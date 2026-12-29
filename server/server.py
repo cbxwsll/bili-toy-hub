@@ -1,0 +1,1186 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""BiliToy Hub - self-hosted companion server for the Bilibili Toy launcher.
+
+Standard library only (http.server + sqlite3 + secrets + urllib ...).
+No pip dependencies, no framework, no email verification codes, no gating.
+
+Account model (site SSO, version 2)
+-----------------------------------
+* Email identities belong to the site-wide account centre (chat-app, reached
+  through the site-root /api/auth/*).  Toy Hub stores NO passwords and NO email
+  sessions.  It validates an SSO Bearer token or the `skylin_sso` cookie by
+  calling  <TOY_HUB_AUTH_BASE>/api/auth/me  and keys that user's data by
+  owner_key = "u:<chat-app user id>".
+* Bilibili identities are independent and issued by this server through
+  POST /api/bili/login.  Their data is keyed by owner_key = "b:<mid>" and the
+  stable `bili_token` is stored in bili_links.
+* POST /api/bili/link (site-account auth only) binds a `mid` to the signed-in
+  site account.  If the `mid` is still a standalone Bilibili identity, its data
+  is merged into "u:<id>" and its Bili token then resolves there as well.  A
+  `mid` owned by a different site account returns 409.
+
+Run:
+    python server.py
+
+Environment:
+    TOY_HUB_PORT       listen port (default 8788)
+    TOY_HUB_HOST       bind address (default 127.0.0.1)
+    TOY_HUB_DATA       data directory (default ./data, DB at <data>/toyhub.db)
+    TOY_HUB_SUPPORT    path to support.json (default ./support.json)
+    TOY_HUB_AUTH_BASE  site account centre base URL (default http://127.0.0.1:8080)
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import secrets
+import sqlite3
+import sys
+import traceback
+import urllib.error
+import urllib.request
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from http.cookies import CookieError, SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import unquote
+
+APP_NAME = "BiliToy Hub"
+VERSION = "2.0.0"
+SCHEMA_VERSION = 2
+
+BASE_DIR = Path(__file__).resolve().parent
+WEB_DIR = (BASE_DIR / "web").resolve()
+
+
+def _env_path(name: str, default: Path) -> Path:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    return Path(raw).expanduser().resolve()
+
+
+DATA_DIR = _env_path("TOY_HUB_DATA", BASE_DIR / "data")
+DB_PATH = DATA_DIR / "toyhub.db"
+SUPPORT_PATH = _env_path("TOY_HUB_SUPPORT", BASE_DIR / "support.json")
+
+HOST = (os.environ.get("TOY_HUB_HOST") or "127.0.0.1").strip() or "127.0.0.1"
+
+try:
+    PORT = int(os.environ.get("TOY_HUB_PORT", "8788"))
+except ValueError:
+    sys.stderr.write("[toyhub] TOY_HUB_PORT must be an integer\n")
+    raise SystemExit(2)
+if not 1 <= PORT <= 65535:
+    sys.stderr.write("[toyhub] TOY_HUB_PORT must be between 1 and 65535\n")
+    raise SystemExit(2)
+
+# Site-wide account centre (chat-app).  Used only for GET /api/auth/me.
+AUTH_BASE = (os.environ.get("TOY_HUB_AUTH_BASE") or "http://127.0.0.1:8080").strip().rstrip("/")
+AUTH_TIMEOUT = 6.0
+SSO_COOKIE = "skylin_sso"
+
+MAX_BODY_BYTES = 2 * 1024 * 1024          # hard cap for any request body
+MAX_CLOUD_BYTES = 1024 * 1024             # 1 MiB serialized cloud payload
+DEFAULT_SUPPORT = {
+    # Author homepage. Never point this at "./" (the Toy Hub page itself).
+    "webpage": "https://skylin.xin/",
+    # Placeholder, override in support.json with the real repository URL.
+    "project_url": "",
+    "bilibili": "https://space.bilibili.com/3493273855330891/",
+    "message": "关注、点赞、投币、收藏都只是支持，不是使用条件。",
+}
+
+MID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+# --------------------------------------------------------------------------- #
+# Errors
+# --------------------------------------------------------------------------- #
+class ApiError(Exception):
+    """An expected API failure with an HTTP status and a safe, user-facing note."""
+
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+class AuthUnavailable(Exception):
+    """The site account centre could not be reached or returned garbage."""
+
+
+# --------------------------------------------------------------------------- #
+# Small helpers
+# --------------------------------------------------------------------------- #
+def now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def is_bili_owner(owner_key: str) -> bool:
+    return owner_key.startswith("b:")
+
+
+def owner_id(owner_key: str) -> str:
+    return owner_key.split(":", 1)[1] if ":" in owner_key else owner_key
+
+
+def maybe_int(value: str):
+    text = str(value)
+    if text.lstrip("-").isdigit():
+        try:
+            return int(text)
+        except ValueError:
+            pass
+    return text
+
+
+# --------------------------------------------------------------------------- #
+# Input validation
+# --------------------------------------------------------------------------- #
+def required_str(body: dict, key: str, max_len: int, label: str) -> str:
+    value = body.get(key)
+    if not isinstance(value, str):
+        raise ApiError(400, "缺少 {}（字符串）".format(label))
+    value = value.strip()
+    if not value:
+        raise ApiError(400, "{} 不能为空".format(label))
+    if len(value) > max_len:
+        raise ApiError(400, "{} 过长（最多 {} 个字符）".format(label, max_len))
+    if any(ord(ch) < 32 and ch not in "\t\n\r" for ch in value):
+        raise ApiError(400, "{} 包含无效字符".format(label))
+    return value
+
+
+def optional_str(body: dict, key: str, max_len: int, label: str) -> str:
+    value = body.get(key)
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ApiError(400, "{} 必须是字符串".format(label))
+    value = value.strip()
+    if len(value) > max_len:
+        raise ApiError(400, "{} 过长（最多 {} 个字符）".format(label, max_len))
+    if any(ord(ch) < 32 and ch not in "\t\n\r" for ch in value):
+        raise ApiError(400, "{} 包含无效字符".format(label))
+    return value
+
+
+def normalize_mid(value) -> str:
+    if isinstance(value, bool) or value is None or isinstance(value, (list, dict, float)):
+        raise ApiError(400, "无效的 B 站 mid")
+    if isinstance(value, int):
+        mid = str(value)
+    elif isinstance(value, str):
+        mid = value.strip()
+    else:
+        raise ApiError(400, "无效的 B 站 mid")
+    if not MID_RE.match(mid):
+        raise ApiError(400, "无效的 B 站 mid")
+    return mid
+
+
+def normalize_level(value) -> int:
+    if value is None or value == "":
+        return 0
+    if isinstance(value, bool):
+        raise ApiError(400, "level 必须是 0-100 的整数")
+    if isinstance(value, int):
+        number = value
+    elif isinstance(value, float) and value.is_integer():
+        number = int(value)
+    elif isinstance(value, str) and value.strip().isdigit():
+        number = int(value.strip())
+    else:
+        raise ApiError(400, "level 必须是 0-100 的整数")
+    if not 0 <= number <= 100:
+        raise ApiError(400, "level 必须是 0-100 的整数")
+    return number
+
+
+def clean_toy_id(raw: str) -> str:
+    toy_id = unquote(raw).strip()
+    if (
+        not toy_id
+        or len(toy_id) > 128
+        or "/" in toy_id
+        or "\\" in toy_id
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in toy_id)
+    ):
+        raise ApiError(400, "无效的 toy_id")
+    return toy_id
+
+
+def parse_bili_payload(body: dict):
+    mid = normalize_mid(body.get("mid"))
+    uname = required_str(body, "uname", 80, "uname")
+    face = optional_str(body, "face", 2048, "face")
+    level = normalize_level(body.get("level"))
+    return mid, uname, face, level
+
+
+# --------------------------------------------------------------------------- #
+# Storage: data is keyed by owner_key, never by local user rows
+# --------------------------------------------------------------------------- #
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS favorites (
+    owner_key   TEXT NOT NULL,
+    toy_id      TEXT NOT NULL,
+    title       TEXT NOT NULL,
+    url         TEXT NOT NULL,
+    poster      TEXT NOT NULL DEFAULT '',
+    category    TEXT NOT NULL DEFAULT '',
+    author      TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL,
+    PRIMARY KEY (owner_key, toy_id)
+);
+
+CREATE TABLE IF NOT EXISTS cloud_saves (
+    owner_key   TEXT NOT NULL,
+    toy_id      TEXT NOT NULL,
+    title       TEXT NOT NULL,
+    data        TEXT NOT NULL,
+    size        INTEGER NOT NULL,
+    updated_at  TEXT NOT NULL,
+    PRIMARY KEY (owner_key, toy_id)
+);
+
+CREATE TABLE IF NOT EXISTS bili_links (
+    mid         TEXT PRIMARY KEY,
+    uname       TEXT NOT NULL,
+    face        TEXT NOT NULL DEFAULT '',
+    level       INTEGER NOT NULL DEFAULT 0,
+    owner_key   TEXT NOT NULL,
+    bili_token  TEXT NOT NULL UNIQUE,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_bili_owner ON bili_links(owner_key);
+
+-- Small cache of site users seen through /api/auth/me.  It lets a merged
+-- Bilibili token return the email/nickname of the site account it now belongs
+-- to (Toy Hub has no way to look a chat-app user up by id).  Not an account
+-- table: there are no passwords, sessions or local email users here.
+CREATE TABLE IF NOT EXISTS email_users (
+    user_id     TEXT PRIMARY KEY,
+    email       TEXT,
+    nickname    TEXT,
+    updated_at  TEXT NOT NULL
+);
+"""
+
+LEGACY_TABLES = ("accounts", "sessions", "favorites", "cloud_saves", "bili_links", "email_users")
+
+
+@contextmanager
+def database():
+    """Open a connection, commit on success, roll back on error, always close."""
+    conn = sqlite3.connect(str(DB_PATH), timeout=10)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA busy_timeout = 5000")
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def init_storage() -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    with database() as conn:
+        conn.execute("PRAGMA journal_mode = WAL")
+        # A pre-SSO local database (user_id based) is not migrated: there was
+        # no production deployment of that model.  Rebuild the schema instead.
+        try:
+            version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        except (TypeError, ValueError):
+            version = 0
+        has_favorites = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'favorites'"
+        ).fetchone()
+        if version < SCHEMA_VERSION and has_favorites:
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(favorites)").fetchall()}
+            if "owner_key" not in columns:
+                for table in LEGACY_TABLES:
+                    conn.execute("DROP TABLE IF EXISTS " + table)
+        conn.executescript(SCHEMA)
+        conn.execute("PRAGMA user_version = {}".format(SCHEMA_VERSION))
+
+
+def new_bili_token(conn) -> str:
+    while True:
+        token = secrets.token_urlsafe(32)
+        if not conn.execute("SELECT 1 FROM bili_links WHERE bili_token = ?", (token,)).fetchone():
+            return token
+
+
+# --------------------------------------------------------------------------- #
+# Identity helpers (SSO email user <-> owner_key "u:<id>", Bilibili <-> "b:<mid>")
+# --------------------------------------------------------------------------- #
+def public_chat_user(chat_user: dict) -> dict:
+    """Pass through the chat-app user object, normalising nickname fields."""
+    user = dict(chat_user)
+    nickname = user.get("nickname")
+    if not isinstance(nickname, str) or not nickname.strip():
+        for candidate in (user.get("display_name"), user.get("username"), user.get("email")):
+            if isinstance(candidate, str) and candidate.strip():
+                nickname = candidate.split("@", 1)[0] if candidate == user.get("email") else candidate
+                break
+    if not isinstance(nickname, str) or not nickname.strip():
+        nickname = "玩家"
+    user["nickname"] = nickname.strip()
+    user["display_name"] = user["nickname"]  # compatibility alias for older clients
+    return user
+
+
+def cache_email_user(conn, chat_user: dict) -> None:
+    conn.execute(
+        "INSERT INTO email_users (user_id, email, nickname, updated_at) VALUES (?, ?, ?, ?) "
+        "ON CONFLICT(user_id) DO UPDATE SET email = excluded.email, nickname = excluded.nickname, "
+        "updated_at = excluded.updated_at",
+        (
+            str(chat_user.get("id")),
+            chat_user.get("email") if isinstance(chat_user.get("email"), str) else None,
+            chat_user.get("nickname") if isinstance(chat_user.get("nickname"), str) else None,
+            now_iso(),
+        ),
+    )
+
+
+def cached_email_user(conn, user_id: str) -> dict:
+    row = conn.execute("SELECT * FROM email_users WHERE user_id = ?", (str(user_id),)).fetchone()
+    nickname = row["nickname"] if row is not None else None
+    return {
+        "id": maybe_int(user_id),
+        "email": row["email"] if row is not None else None,
+        "nickname": nickname,
+        "display_name": nickname,
+    }
+
+
+def public_bili(row) -> dict:
+    return {
+        "mid": row["mid"],
+        "uname": row["uname"],
+        "face": row["face"],
+        "level": int(row["level"]),
+        "created_at": row["created_at"],
+    }
+
+
+def bili_only_user(bili: dict) -> dict:
+    return {
+        "mid": bili["mid"],
+        "uname": bili["uname"],
+        "face": bili["face"],
+        "level": bili["level"],
+        "created_at": bili["created_at"],
+        "display_name": bili["uname"],
+    }
+
+
+def fetch_sso_user(bearer_token: str = None, sso_cookie: str = None):
+    """Validate credentials against chat-app's GET /api/auth/me.
+
+    Returns the chat-app user dict, or None when the credential is invalid.
+    Raises AuthUnavailable when the account centre cannot be reached / is down.
+    """
+    headers = {"Accept": "application/json"}
+    if bearer_token:
+        headers["Authorization"] = "Bearer " + bearer_token
+    elif sso_cookie:
+        headers["Cookie"] = "{}={}".format(SSO_COOKIE, sso_cookie)
+    else:
+        return None
+
+    request = urllib.request.Request(AUTH_BASE + "/api/auth/me", headers=headers, method="GET")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(request, timeout=AUTH_TIMEOUT) as response:
+            raw = response.read(512 * 1024)
+    except urllib.error.HTTPError as exc:
+        if exc.code in (400, 401, 403):
+            return None
+        raise AuthUnavailable("chat-app /api/auth/me returned HTTP {}".format(exc.code))
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        raise AuthUnavailable(str(exc))
+
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise AuthUnavailable("chat-app returned invalid JSON")
+    if not isinstance(payload, dict):
+        raise AuthUnavailable("chat-app returned an unexpected payload")
+    user = payload.get("user")
+    if not isinstance(user, dict) or user.get("id") in (None, ""):
+        raise AuthUnavailable("chat-app response has no user")
+    return user
+
+
+def merge_owner(conn, source_owner: str, target_owner: str) -> None:
+    """Merge a standalone Bilibili identity into a site account, atomically.
+
+    Rules (also documented in README.md / API.md):
+      * favorites: union; on the same toy_id the site account (target) wins.
+      * cloud saves: union; on the same toy_id the newer updated_at wins, a tie
+        keeps the site account's save.
+      * bili_links.owner_key moves to the target, so the existing bili_token now
+        resolves to the site account.
+    """
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO favorites
+            (owner_key, toy_id, title, url, poster, category, author, created_at, updated_at)
+        SELECT ?, toy_id, title, url, poster, category, author, created_at, updated_at
+        FROM favorites WHERE owner_key = ?
+        """,
+        (target_owner, source_owner),
+    )
+    conn.execute("DELETE FROM favorites WHERE owner_key = ?", (source_owner,))
+
+    conn.execute(
+        """
+        INSERT INTO cloud_saves (owner_key, toy_id, title, data, size, updated_at)
+        SELECT ?, toy_id, title, data, size, updated_at FROM cloud_saves WHERE owner_key = ?
+        ON CONFLICT(owner_key, toy_id) DO UPDATE SET
+            title = excluded.title,
+            data = excluded.data,
+            size = excluded.size,
+            updated_at = excluded.updated_at
+        WHERE excluded.updated_at > cloud_saves.updated_at
+        """,
+        (target_owner, source_owner),
+    )
+    conn.execute("DELETE FROM cloud_saves WHERE owner_key = ?", (source_owner,))
+    conn.execute("UPDATE bili_links SET owner_key = ? WHERE owner_key = ?", (target_owner, source_owner))
+
+
+def owner_links(conn, owner_key: str) -> list:
+    rows = conn.execute(
+        "SELECT mid, uname, face, level, created_at FROM bili_links "
+        "WHERE owner_key = ? ORDER BY created_at ASC, mid ASC",
+        (owner_key,),
+    ).fetchall()
+    return [public_bili(row) for row in rows]
+
+
+def owner_count(conn, table: str, owner_key: str) -> int:
+    assert table in ("favorites", "cloud_saves")
+    return int(conn.execute("SELECT COUNT(*) AS n FROM " + table + " WHERE owner_key = ?", (owner_key,)).fetchone()["n"])
+
+
+# --------------------------------------------------------------------------- #
+# Support configuration
+# --------------------------------------------------------------------------- #
+def load_support() -> dict:
+    support = dict(DEFAULT_SUPPORT)
+    try:
+        if SUPPORT_PATH.is_file():
+            raw = json.loads(SUPPORT_PATH.read_text(encoding="utf-8-sig"))
+            if isinstance(raw, dict):
+                for key in support:
+                    value = raw.get(key)
+                    if isinstance(value, str) and value.strip():
+                        support[key] = value.strip()[:1000]
+    except (OSError, ValueError, UnicodeError) as exc:
+        sys.stderr.write("[toyhub] warning: cannot read {}: {}\n".format(SUPPORT_PATH, exc))
+    return support
+
+
+# --------------------------------------------------------------------------- #
+# HTTP handler
+# --------------------------------------------------------------------------- #
+CSP = (
+    "default-src 'self'; img-src 'self' data: https: http:; "
+    "style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; "
+    "font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; "
+    "frame-ancestors 'none'"
+)
+MIME_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".ico": "image/x-icon",
+    ".txt": "text/plain; charset=utf-8",
+}
+
+
+class ToyHubHandler(BaseHTTPRequestHandler):
+    server_version = "BiliToyHub/" + VERSION
+    protocol_version = "HTTP/1.1"
+    sys_version = ""
+
+    # ---- plumbing --------------------------------------------------------- #
+    def log_message(self, fmt, *args):  # keep access logs short and on stderr
+        sys.stderr.write("[toyhub] {} {}\n".format(self.address_string(), fmt % args))
+
+    def _security_headers(self):
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+
+    def _cors_headers(self):
+        self.send_header("Access-Control-Allow-Origin", "*")
+
+    def _send_json(self, status: int, payload, extra_headers=None):
+        data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self._cors_headers()
+        self._security_headers()
+        if self.close_connection:
+            self.send_header("Connection", "close")
+        for key, value in extra_headers or []:
+            self.send_header(key, value)
+        self.end_headers()
+        if self.command != "HEAD":
+            try:
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                self.close_connection = True
+
+    def _send_plain(self, status: int, text: str, extra_headers=None):
+        data = (text + "\n").encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self._security_headers()
+        if self.close_connection:
+            self.send_header("Connection", "close")
+        for key, value in extra_headers or []:
+            self.send_header(key, value)
+        self.end_headers()
+        if self.command != "HEAD":
+            try:
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                self.close_connection = True
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self._cors_headers()
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Bili-Token")
+        self.send_header("Access-Control-Max-Age", "86400")
+        self._security_headers()
+        self.end_headers()
+
+    def do_GET(self):
+        self._handle("GET")
+
+    def do_HEAD(self):
+        self._handle("HEAD")
+
+    def do_POST(self):
+        self._handle("POST")
+
+    def do_PUT(self):
+        self._handle("PUT")
+
+    def do_DELETE(self):
+        self._handle("DELETE")
+
+    def _handle(self, method: str):
+        path = self.path.split("?", 1)[0]
+        try:
+            if path == "/api" or path.startswith("/api/"):
+                api_method = "GET" if method == "HEAD" else method
+                try:
+                    self._handle_api(api_method, path)
+                except ApiError as exc:
+                    self._send_json(exc.status, {"ok": False, "error": exc.message})
+            else:
+                if method in ("GET", "HEAD"):
+                    self._serve_static(path, head=(method == "HEAD"))
+                else:
+                    self._send_plain(405, "Method Not Allowed", extra_headers=[("Allow", "GET, HEAD")])
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
+        except Exception:  # never leak a stack trace or DB detail to the client
+            traceback.print_exc()
+            self.close_connection = True
+            try:
+                self._send_json(500, {"ok": False, "error": "服务器内部错误"})
+            except Exception:
+                pass
+
+    # ---- request helpers -------------------------------------------------- #
+    def _read_json_body(self):
+        raw_length = self.headers.get("Content-Length")
+        try:
+            length = int(raw_length) if raw_length is not None else 0
+        except ValueError:
+            raise ApiError(400, "无效的 Content-Length")
+        if length < 0:
+            raise ApiError(400, "无效的 Content-Length")
+        if length > MAX_BODY_BYTES:
+            self.close_connection = True
+            raise ApiError(413, "请求体过大")
+        if length == 0:
+            return {}
+        raw = self.rfile.read(length)
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            raise ApiError(400, "请求体必须是合法的 JSON")
+
+    def _json_body_object(self) -> dict:
+        body = self._read_json_body()
+        if not isinstance(body, dict):
+            raise ApiError(400, "请求体必须是 JSON 对象")
+        return body
+
+    def _bearer_token(self):
+        authz = self.headers.get("Authorization")
+        if authz:
+            parts = authz.strip().split(None, 1)
+            if len(parts) == 2 and parts[0].lower() == "bearer" and parts[1].strip():
+                return parts[1].strip()
+        return None
+
+    def _x_bili_token(self):
+        value = self.headers.get("X-Bili-Token")
+        return value.strip() if value and value.strip() else None
+
+    def _sso_cookie(self):
+        raw = self.headers.get("Cookie")
+        if not raw:
+            return None
+        try:
+            jar = SimpleCookie()
+            jar.load(raw)
+        except CookieError:
+            return None
+        morsel = jar.get(SSO_COOKIE)
+        return morsel.value if morsel and morsel.value else None
+
+    def _bili_auth(self, conn, link, via: str) -> dict:
+        owner_key = link["owner_key"]
+        bili = public_bili(link)
+        if is_bili_owner(owner_key):
+            return {
+                "owner_key": owner_key,
+                "kind": "bili",
+                "user": bili_only_user(bili),
+                "via": via,
+                "email_auth": False,
+                "bili": bili,
+                "chat_user": None,
+            }
+        # Merged link: the owning identity is the site account.
+        return {
+            "owner_key": owner_key,
+            "kind": "email",
+            "user": cached_email_user(conn, owner_id(owner_key)),
+            "via": via,
+            "email_auth": False,
+            "bili": bili,
+            "chat_user": None,
+        }
+
+    def _email_auth(self, conn, chat_user: dict, via: str, cache: bool = True) -> dict:
+        cache_email_user(conn, chat_user)
+        owner_key = "u:{}".format(chat_user.get("id"))
+        return {
+            "owner_key": owner_key,
+            "kind": "email",
+            "user": public_chat_user(chat_user),
+            "via": via,
+            "email_auth": True,
+            "bili": None,
+            "chat_user": chat_user,
+        }
+
+    def _authenticate(self, conn, require_site_auth: bool = False) -> dict:
+        """Resolve the request identity.
+
+        Order: Bearer (Toy Hub bili token first, then chat-app SSO) -> X-Bili-Token
+        -> skylin_sso cookie.  `require_site_auth` rejects Bili-token callers
+        (used for binding / unbinding Bilibili accounts).
+        """
+        bearer = self._bearer_token()
+        if bearer:
+            link = conn.execute("SELECT * FROM bili_links WHERE bili_token = ?", (bearer,)).fetchone()
+            if link is not None:
+                if require_site_auth:
+                    raise ApiError(403, "此操作需要使用站点账号登录，B 站令牌不能绑定或解绑")
+                return self._bili_auth(conn, link, via="bili_token")
+            try:
+                chat_user = fetch_sso_user(bearer_token=bearer)
+            except AuthUnavailable:
+                raise ApiError(503, "站点账户服务暂不可用，请稍后重试")
+            if chat_user is None:
+                raise ApiError(401, "未登录、登录已过期或令牌无效")
+            return self._email_auth(conn, chat_user, via="sso_bearer")
+
+        xbt = self._x_bili_token()
+        if xbt:
+            link = conn.execute("SELECT * FROM bili_links WHERE bili_token = ?", (xbt,)).fetchone()
+            if link is None:
+                raise ApiError(401, "B 站令牌无效或已解绑")
+            if require_site_auth:
+                raise ApiError(403, "此操作需要使用站点账号登录，B 站令牌不能绑定或解绑")
+            return self._bili_auth(conn, link, via="bili_token")
+
+        cookie = self._sso_cookie()
+        if cookie:
+            try:
+                chat_user = fetch_sso_user(sso_cookie=cookie)
+            except AuthUnavailable:
+                raise ApiError(503, "站点账户服务暂不可用，请稍后重试")
+            if chat_user is None:
+                raise ApiError(401, "未登录、登录已过期或令牌无效")
+            return self._email_auth(conn, chat_user, via="sso_cookie")
+
+        raise ApiError(401, "未登录或缺少认证凭证")
+
+    def _me_payload(self, conn, auth: dict) -> dict:
+        owner_key = auth["owner_key"]
+        return {
+            "ok": True,
+            "auth_kind": auth["kind"],
+            "via": auth["via"],
+            "owner_key": owner_key,
+            "user": auth["user"],
+            "bili_links": owner_links(conn, owner_key),
+            "favorites_count": owner_count(conn, "favorites", owner_key),
+            "cloud_count": owner_count(conn, "cloud_saves", owner_key),
+        }
+
+    def _require_method(self, method: str, allowed):
+        if method not in allowed:
+            raise ApiError(405, "Method Not Allowed")
+
+    # ---- static files ----------------------------------------------------- #
+    def _serve_static(self, path: str, head: bool = False):
+        rel = unquote(path)
+        if rel in ("", "/"):
+            rel = "index.html"
+        rel = rel.lstrip("/")
+        try:
+            target = (WEB_DIR / rel).resolve()
+            relative = target.relative_to(WEB_DIR)
+        except (ValueError, OSError):
+            self._send_plain(404, "Not Found")
+            return
+        if any(part.startswith(".") for part in relative.parts) or not target.is_file():
+            self._send_plain(404, "Not Found")
+            return
+        try:
+            data = target.read_bytes()
+        except OSError:
+            self._send_plain(404, "Not Found")
+            return
+
+        content_type = MIME_TYPES.get(target.suffix.lower(), "application/octet-stream")
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-cache")
+        if target.suffix.lower() == ".html":
+            self.send_header("Content-Security-Policy", CSP)
+        self._security_headers()
+        self.end_headers()
+        if not head:
+            try:
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                self.close_connection = True
+
+    # ---- API routing ------------------------------------------------------ #
+    def _handle_api(self, method: str, path: str):
+        if path == "/api/health":
+            self._require_method(method, ("GET",))
+            return self._api_health()
+        if path == "/api/stats":
+            self._require_method(method, ("GET",))
+            return self._api_stats()
+        if path == "/api/support":
+            self._require_method(method, ("GET",))
+            return self._api_support()
+
+        # Site-wide register / login / logout live in chat-app at the site-root
+        # /api/auth/*; Toy Hub only exposes its unified identity endpoint.
+        if path == "/api/auth/me":
+            self._require_method(method, ("GET",))
+            return self._api_me()
+
+        if path == "/api/favorites":
+            self._require_method(method, ("GET",))
+            return self._api_favorites_list()
+        if path.startswith("/api/favorites/"):
+            raw_id = path[len("/api/favorites/"):]
+            if method == "PUT":
+                return self._api_favorite_put(raw_id)
+            if method == "DELETE":
+                return self._api_favorite_delete(raw_id)
+            raise ApiError(405, "Method Not Allowed")
+
+        if path == "/api/cloud":
+            self._require_method(method, ("GET",))
+            return self._api_cloud_list()
+        if path.startswith("/api/cloud/"):
+            raw_id = path[len("/api/cloud/"):]
+            if method == "GET":
+                return self._api_cloud_get(raw_id)
+            if method == "PUT":
+                return self._api_cloud_put(raw_id)
+            if method == "DELETE":
+                return self._api_cloud_delete(raw_id)
+            raise ApiError(405, "Method Not Allowed")
+
+        if path == "/api/bili/login":
+            self._require_method(method, ("POST",))
+            return self._api_bili_login()
+        if path == "/api/bili/link":
+            self._require_method(method, ("POST",))
+            return self._api_bili_link()
+        if path.startswith("/api/bili/link/"):
+            raw_id = path[len("/api/bili/link/"):]
+            self._require_method(method, ("DELETE",))
+            return self._api_bili_unlink(raw_id)
+
+        raise ApiError(404, "接口不存在")
+
+    # ---- public endpoints -------------------------------------------------- #
+    def _api_health(self):
+        self._send_json(200, {"ok": True, "name": APP_NAME, "version": VERSION, "time": now_iso()})
+
+    def _api_stats(self):
+        with database() as conn:
+            email_users = int(conn.execute("SELECT COUNT(*) AS n FROM email_users").fetchone()["n"])
+            bili_only = int(
+                conn.execute("SELECT COUNT(*) AS n FROM bili_links WHERE owner_key LIKE 'b:%'").fetchone()["n"]
+            )
+            favorites = int(conn.execute("SELECT COUNT(*) AS n FROM favorites").fetchone()["n"])
+            cloud_saves = int(conn.execute("SELECT COUNT(*) AS n FROM cloud_saves").fetchone()["n"])
+            bili_links = int(conn.execute("SELECT COUNT(*) AS n FROM bili_links").fetchone()["n"])
+        # `users` = site accounts seen so far (cached from SSO) + standalone
+        # Bilibili identities.  Toy Hub has no local account table.
+        self._send_json(
+            200,
+            {
+                "ok": True,
+                "users": email_users + bili_only,
+                "favorites": favorites,
+                "cloud_saves": cloud_saves,
+                "bili_links": bili_links,
+            },
+        )
+
+    def _api_support(self):
+        self._send_json(200, {"ok": True, **load_support()})
+
+    # ---- unified identity endpoint ----------------------------------------- #
+    def _api_me(self):
+        with database() as conn:
+            auth = self._authenticate(conn)
+            payload = self._me_payload(conn, auth)
+        self._send_json(200, payload)
+
+    # ---- Bilibili identity -------------------------------------------------- #
+    def _api_bili_login(self):
+        """Launcher-asserted Bilibili login.  Creates/uses a Bilibili identity.
+
+        Unlinked mids get a standalone identity (owner_key "b:<mid>", no email).
+        When the mid is already merged into a site account, the same bili_token
+        is returned together with that site account (auth_kind "email").
+        """
+        body = self._json_body_object()
+        mid, uname, face, level = parse_bili_payload(body)
+        with database() as conn:
+            now = now_iso()
+            link = conn.execute("SELECT * FROM bili_links WHERE mid = ?", (mid,)).fetchone()
+            if link is not None:
+                conn.execute(
+                    "UPDATE bili_links SET uname = ?, face = ?, level = ?, updated_at = ? WHERE mid = ?",
+                    (uname, face, level, now, mid),
+                )
+                token = link["bili_token"]
+                created_at = link["created_at"]
+                owner_key = link["owner_key"]
+            else:
+                token = new_bili_token(conn)
+                conn.execute(
+                    "INSERT INTO bili_links (mid, uname, face, level, owner_key, bili_token, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (mid, uname, face, level, "b:" + mid, token, now, now),
+                )
+                created_at = now
+                owner_key = "b:" + mid
+
+            bili = {"mid": mid, "uname": uname, "face": face, "level": level, "created_at": created_at}
+            if is_bili_owner(owner_key):
+                user = bili_only_user(bili)
+                kind = "bili"
+            else:
+                # Merged mid: reflect the owning site account (from the cache
+                # written when it was bound / last seen through SSO).
+                user = cached_email_user(conn, owner_id(owner_key))
+                kind = "email"
+        self._send_json(
+            200,
+            {
+                "ok": True,
+                "token": token,
+                "user": user,
+                "bili": bili,
+                "auth_kind": kind,
+                "owner_key": owner_key,
+            },
+        )
+
+    def _api_bili_link(self):
+        """Bind a Bilibili mid to the signed-in site account (merge if needed)."""
+        with database() as conn:
+            auth = self._authenticate(conn, require_site_auth=True)
+            body = self._json_body_object()
+            mid, uname, face, level = parse_bili_payload(body)
+            target = auth["owner_key"]          # always "u:<chat-app id>" here
+            now = now_iso()
+            link = conn.execute("SELECT * FROM bili_links WHERE mid = ?", (mid,)).fetchone()
+            if link is None:
+                token = new_bili_token(conn)
+                conn.execute(
+                    "INSERT INTO bili_links (mid, uname, face, level, owner_key, bili_token, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (mid, uname, face, level, target, token, now, now),
+                )
+                created_at = now
+            else:
+                owner = link["owner_key"]
+                token = link["bili_token"]
+                created_at = link["created_at"]
+                if owner != target:
+                    if not is_bili_owner(owner):
+                        raise ApiError(409, "该 B 站账号已绑定其他站点账号，无法自动合并")
+                    merge_owner(conn, owner, target)
+                conn.execute(
+                    "UPDATE bili_links SET uname = ?, face = ?, level = ?, updated_at = ? WHERE mid = ?",
+                    (uname, face, level, now, mid),
+                )
+            bili = {"mid": mid, "uname": uname, "face": face, "level": level, "created_at": created_at}
+        self._send_json(200, {"ok": True, "bili": bili, "bili_token": token, "owner_key": target})
+
+    def _api_bili_unlink(self, raw_id: str):
+        mid = unquote(raw_id).strip()
+        if not MID_RE.match(mid):
+            raise ApiError(400, "无效的 B 站 mid")
+        with database() as conn:
+            auth = self._authenticate(conn, require_site_auth=True)
+            account_owner = auth["owner_key"]
+            link = conn.execute("SELECT * FROM bili_links WHERE mid = ?", (mid,)).fetchone()
+            if link is not None:
+                if link["owner_key"] != account_owner:
+                    raise ApiError(409, "该 B 站账号不属于当前站点账号")
+                conn.execute("DELETE FROM bili_links WHERE mid = ?", (mid,))
+            # Idempotent: unlinking an already absent / already revoked mid is fine.
+        self._send_json(200, {"ok": True})
+
+    # ---- favorites ---------------------------------------------------------- #
+    def _api_favorites_list(self):
+        with database() as conn:
+            auth = self._authenticate(conn)
+            rows = conn.execute(
+                "SELECT toy_id, title, url, poster, category, author, created_at "
+                "FROM favorites WHERE owner_key = ? ORDER BY created_at DESC, rowid DESC",
+                (auth["owner_key"],),
+            ).fetchall()
+        self._send_json(200, {"ok": True, "items": [dict(row) for row in rows]})
+
+    def _api_favorite_put(self, raw_id: str):
+        toy_id = clean_toy_id(raw_id)
+        with database() as conn:
+            auth = self._authenticate(conn)
+            owner_key = auth["owner_key"]
+            body = self._json_body_object()
+            title = required_str(body, "title", 300, "title")
+            url = required_str(body, "url", 2048, "url")
+            poster = optional_str(body, "poster", 2048, "poster")
+            category = optional_str(body, "category", 80, "category")
+            author = optional_str(body, "author", 120, "author")
+            now = now_iso()
+            conn.execute(
+                """
+                INSERT INTO favorites (owner_key, toy_id, title, url, poster, category, author, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(owner_key, toy_id) DO UPDATE SET
+                    title = excluded.title,
+                    url = excluded.url,
+                    poster = excluded.poster,
+                    category = excluded.category,
+                    author = excluded.author,
+                    updated_at = excluded.updated_at
+                """,
+                (owner_key, toy_id, title, url, poster, category, author, now, now),
+            )
+            row = conn.execute(
+                "SELECT toy_id, title, url, poster, category, author, created_at "
+                "FROM favorites WHERE owner_key = ? AND toy_id = ?",
+                (owner_key, toy_id),
+            ).fetchone()
+        self._send_json(200, {"ok": True, "item": dict(row)})
+
+    def _api_favorite_delete(self, raw_id: str):
+        toy_id = clean_toy_id(raw_id)
+        with database() as conn:
+            auth = self._authenticate(conn)
+            conn.execute(
+                "DELETE FROM favorites WHERE owner_key = ? AND toy_id = ?",
+                (auth["owner_key"], toy_id),
+            )
+        self._send_json(200, {"ok": True})
+
+    # ---- cloud saves -------------------------------------------------------- #
+    def _api_cloud_list(self):
+        with database() as conn:
+            auth = self._authenticate(conn)
+            rows = conn.execute(
+                "SELECT toy_id, title, size, updated_at FROM cloud_saves "
+                "WHERE owner_key = ? ORDER BY updated_at DESC, rowid DESC",
+                (auth["owner_key"],),
+            ).fetchall()
+        self._send_json(200, {"ok": True, "items": [dict(row) for row in rows]})
+
+    def _api_cloud_get(self, raw_id: str):
+        toy_id = clean_toy_id(raw_id)
+        with database() as conn:
+            auth = self._authenticate(conn)
+            row = conn.execute(
+                "SELECT toy_id, title, data, updated_at FROM cloud_saves WHERE owner_key = ? AND toy_id = ?",
+                (auth["owner_key"], toy_id),
+            ).fetchone()
+        if row is None:
+            raise ApiError(404, "未找到该云存档")
+        try:
+            data = json.loads(row["data"])
+        except ValueError:
+            raise ApiError(500, "云存档数据损坏")
+        self._send_json(
+            200,
+            {
+                "ok": True,
+                "item": {
+                    "toy_id": row["toy_id"],
+                    "title": row["title"],
+                    "data": data,
+                    "updated_at": row["updated_at"],
+                },
+            },
+        )
+
+    def _api_cloud_put(self, raw_id: str):
+        toy_id = clean_toy_id(raw_id)
+        with database() as conn:
+            auth = self._authenticate(conn)
+            owner_key = auth["owner_key"]
+            body = self._json_body_object()
+            if "data" not in body:
+                raise ApiError(400, "缺少 data 字段")
+            data = body["data"]
+            try:
+                serialized = json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+            except (TypeError, ValueError):
+                raise ApiError(400, "data 必须是合法的 JSON 值")
+            size = len(serialized.encode("utf-8"))
+            if size > MAX_CLOUD_BYTES:
+                raise ApiError(413, "云存档数据超过 1 MB 限制")
+            title_value = body.get("title")
+            if title_value is not None and not isinstance(title_value, str):
+                raise ApiError(400, "title 必须是字符串")
+            title = title_value.strip() if isinstance(title_value, str) else ""
+            if len(title) > 120:
+                raise ApiError(400, "title 过长（最多 120 个字符）")
+            existing = conn.execute(
+                "SELECT title FROM cloud_saves WHERE owner_key = ? AND toy_id = ?", (owner_key, toy_id)
+            ).fetchone()
+            if not title:
+                title = existing["title"] if existing is not None else toy_id
+            now = now_iso()
+            conn.execute(
+                """
+                INSERT INTO cloud_saves (owner_key, toy_id, title, data, size, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(owner_key, toy_id) DO UPDATE SET
+                    title = excluded.title,
+                    data = excluded.data,
+                    size = excluded.size,
+                    updated_at = excluded.updated_at
+                """,
+                (owner_key, toy_id, title, serialized, size, now),
+            )
+        self._send_json(200, {"ok": True, "item": {"toy_id": toy_id, "title": title, "updated_at": now}})
+
+    def _api_cloud_delete(self, raw_id: str):
+        toy_id = clean_toy_id(raw_id)
+        with database() as conn:
+            auth = self._authenticate(conn)
+            conn.execute(
+                "DELETE FROM cloud_saves WHERE owner_key = ? AND toy_id = ?",
+                (auth["owner_key"], toy_id),
+            )
+        self._send_json(200, {"ok": True})
+
+
+# --------------------------------------------------------------------------- #
+# Entry point
+# --------------------------------------------------------------------------- #
+def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
+
+    init_storage()
+
+    if not (WEB_DIR / "index.html").is_file():
+        sys.stderr.write("[toyhub] warning: web UI not found at {}\n".format(WEB_DIR))
+
+    try:
+        httpd = ThreadingHTTPServer((HOST, PORT), ToyHubHandler)
+    except OSError as exc:
+        sys.stderr.write("[toyhub] cannot bind {}:{}: {}\n".format(HOST, PORT, exc))
+        return 1
+    httpd.daemon_threads = True
+
+    shown_host = "127.0.0.1" if HOST in ("0.0.0.0", "::") else HOST
+    support_state = "loaded" if SUPPORT_PATH.is_file() else "not found, using defaults"
+    print("BiliToy Hub {} starting".format(VERSION))
+    print("  URL      : http://{}:{}".format(shown_host, PORT))
+    print("  Bind     : {}".format(HOST))
+    print("  Web root : {}".format(WEB_DIR))
+    print("  Database : {}".format(DB_PATH))
+    print("  Support  : {} ({})".format(SUPPORT_PATH, support_state))
+    print("  Site auth: {} (email identity via /api/auth/me)".format(AUTH_BASE))
+    print("  No email verification, no follow/like/coin gate. Ctrl+C to stop.")
+    sys.stdout.flush()
+
+    try:
+        httpd.serve_forever(poll_interval=0.5)
+    except KeyboardInterrupt:
+        print("\n[toyhub] stopped")
+    finally:
+        httpd.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

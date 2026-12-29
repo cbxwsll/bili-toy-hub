@@ -1,0 +1,25 @@
+# Runtime data, cookies, tokens and local databases
+**/data/
+**/*.db
+**/*.db-wal
+**/*.db-shm
+**/hub.json
+**/launcher.log
+**/selftest*
+**/.env
+**/support.json
+**/__pycache__/
+**/*.pyc
+
+# Build output
+launcher/bin/
+launcher/obj/
+launcher/_probe/
+launcher/_build*.log
+
+# Tooling
+node_modules/
+.vs/
+.idea/
+.DS_Store
+Thumbs.db

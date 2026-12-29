@@ -1,0 +1,47 @@
+# BiliToy Hub — Caddy snippet
+#
+# Add the lines below NEXT TO the other /project/... routes inside the existing
+# skylin.xin site block (do not create a separate site block for Toy Hub):
+#
+#   https://skylin.xin {
+#       # ... existing /project/... routes ...
+#
+#       redir /project/toy-hub /project/toy-hub/ 308
+#       handle_path /project/toy-hub* {
+#           reverse_proxy 127.0.0.1:8788
+#       }
+#   }
+#
+# Public URL: https://skylin.xin/project/toy-hub/
+#
+# How the prefix works:
+#   * The frontend loads assets and calls APIs with RELATIVE URLs
+#     (styles.css, app.js, api/auth/me), so every request goes to
+#     /project/toy-hub/... automatically.
+#   * handle_path strips /project/toy-hub before proxying, so the backend still
+#     receives "/", "/styles.css", "/api/auth/me" — exactly as when it is opened
+#     directly at http://127.0.0.1:8788/.
+#   * The trailing slash matters for relative assets. The `redir` line
+#     canonicalises /project/toy-hub -> /project/toy-hub/ (Caddy applies `redir`
+#     before `handle_path` in its directive order, so listing it first is fine).
+#   * The launcher should use the prefix in its API base URL, e.g.
+#     https://skylin.xin/project/toy-hub + /api/auth/me (no trailing slash on the
+#     base), or call 127.0.0.1:8788 directly when running on the same host.
+#
+# Site-wide accounts (chat-app):
+#   * /api/auth/register, /api/auth/login, /api/auth/logout and SSO "me" live at
+#     the ABSOLUTE site root (/api/auth/*) and are routed to the existing
+#     chat-app (127.0.0.1:8080).  Do NOT route /api/auth/* to Toy Hub, and do
+#     not add a site block for Toy Hub here.
+#   * The Toy Hub web page calls those site-root auth endpoints for email
+#     login / registration / logout, while its own APIs are called relative to
+#     /project/toy-hub/ (api/favorites, api/cloud, api/auth/me, api/support ...).
+#   * chat-app must set the skylin_sso cookie with Domain=.skylin.xin so the
+#     browser sends it to /project/toy-hub/ as well; Toy Hub forwards only that
+#     cookie (or the Bearer token) to http://127.0.0.1:8080/api/auth/me.
+
+redir /project/toy-hub /project/toy-hub/ 308
+
+handle_path /project/toy-hub* {
+    reverse_proxy 127.0.0.1:8788
+}

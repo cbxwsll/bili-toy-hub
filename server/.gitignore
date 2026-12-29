@@ -1,0 +1,19 @@
+# Runtime data: SQLite database + WAL/SHM side files
+data/
+
+# Personal support configuration (copy support.json.example -> support.json)
+support.json
+
+# Python artefacts
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+
+# Logs and OS/editor noise
+*.log
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
