@@ -526,6 +526,20 @@ Xl69GV6klzgxW6d2xQIDAQAB
                         )
                     if parsed.path == "/toy/test1/71000000000000-v77/assets/style.css":
                         return self._send_raw(200, b"body{color:#111}", "text/css; charset=utf-8")
+                    if parsed.path == "/toy/test1/71000000000000-v77/assets/app-1234abcd.js":
+                        body = gzip.compress(b"window.__fakeHashedAsset = true;")
+                        return self._send_raw(
+                            200,
+                            body,
+                            "application/javascript; charset=utf-8",
+                            [("Content-Encoding", "gzip")],
+                        )
+                    if parsed.path == "/toy/test1/71000000000000-v77/assets/terrain-1234abcd.hdr":
+                        return self._send_raw(
+                            200,
+                            b"HDR!" + b"0123456789abcdef" * 512,
+                            "application/octet-stream",
+                        )
                     return self._send(404, {"code": -404, "message": "asset not found"})
 
                 return self._send(404, {"code": -404, "message": "not found"})
@@ -1459,6 +1473,34 @@ def main():
             gzip_encoding == "gzip"
             and "__fakeToyLoaded" in gzip.decompress(gzip_raw).decode("utf-8", "replace"),
             "enc={} bytes={}".format(gzip_encoding, len(gzip_raw)),
+        )
+        hashed_request = urllib.request.Request(
+            BASE + play_root + "assets/app-1234abcd.js",
+            headers={"Accept-Encoding": "gzip"},
+            method="GET",
+        )
+        with urllib.request.urlopen(hashed_request, timeout=25) as response:
+            hashed_encoding = response.headers.get("Content-Encoding") or ""
+            hashed_cache = response.headers.get("Cache-Control") or ""
+            hashed_raw = response.read()
+        tester.check(
+            "content-hashed Toy assets are cached immutably and still gzip-encoded",
+            hashed_encoding == "gzip" and "immutable" in hashed_cache
+            and b"fakeHashedAsset" in gzip.decompress(hashed_raw),
+            "enc={} cache={}".format(hashed_encoding, hashed_cache),
+        )
+        hdr_request = urllib.request.Request(
+            BASE + play_root + "assets/terrain-1234abcd.hdr",
+            headers={"Accept-Encoding": "gzip"},
+            method="GET",
+        )
+        with urllib.request.urlopen(hdr_request, timeout=25) as response:
+            hdr_encoding = response.headers.get("Content-Encoding") or ""
+            hdr_raw = response.read()
+        tester.check(
+            "compressible binary Toy assets such as .hdr are gzip-encoded",
+            hdr_encoding == "gzip" and gzip.decompress(hdr_raw).startswith(b"HDR!"),
+            "enc={} bytes={}".format(hdr_encoding, len(hdr_raw)),
         )
         status, headers, _, shim = call("GET", play_root + "__toyhub/play-shim.js?v=1")
         tester.check(

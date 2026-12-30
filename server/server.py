@@ -117,6 +117,23 @@ PLAY_ROUTE_TTL = 600.0
 PLAY_ROUTE_CACHE = {}
 PLAY_ROUTE_LOCK = threading.Lock()
 
+_HASHED_ASSET_RE = re.compile(r"[-.]([A-Za-z0-9_-]{8,})(?=\.[A-Za-z0-9]+$)")
+
+
+def play_asset_cache_control(filename: str) -> str:
+    """Long-cache only content-hashed filenames; keep other Toy assets short."""
+    match = _HASHED_ASSET_RE.search(filename or "")
+    if not match:
+        return "public, max-age=86400"
+    token = match.group(1)
+    has_letter = bool(re.search(r"[A-Za-z]", token))
+    has_digit = bool(re.search(r"[0-9]", token))
+    has_mixed_case = bool(re.search(r"[a-z]", token)) and bool(re.search(r"[A-Z]", token))
+    if has_letter and (has_digit or has_mixed_case):
+        return "public, max-age=31536000, immutable"
+    return "public, max-age=86400"
+
+
 PLAY_CSP = (
     "default-src 'self' https: http: data: blob:; "
     "script-src 'self' 'unsafe-inline' 'unsafe-eval' https: http:; "
@@ -1749,7 +1766,8 @@ code{{font-size:12px;color:rgba(20,18,16,.55)}}
         else:
             content_type = upstream_type or "application/octet-stream"
 
-        compressible = is_html or content_type.lower().startswith(
+        binary_compressible = segments[-1].lower().endswith((".hdr", ".gltf", ".wasm"))
+        compressible = is_html or binary_compressible or content_type.lower().startswith(
             ("text/", "application/javascript", "application/json", "image/svg+xml")
         )
         if not content_encoding and compressible and len(raw) >= 512 and client_accepts_gzip:
@@ -1761,7 +1779,10 @@ code{{font-size:12px;color:rgba(20,18,16,.55)}}
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(raw)))
-        self.send_header("Cache-Control", "no-store" if is_html else "public, max-age=86400")
+        self.send_header(
+            "Cache-Control",
+            "no-store" if is_html else play_asset_cache_control(segments[-1]),
+        )
         if content_encoding:
             self.send_header("Content-Encoding", content_encoding)
         self.send_header("Vary", "Accept-Encoding")
