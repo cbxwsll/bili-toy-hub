@@ -556,10 +556,11 @@ def main():
             "expected public Toy 广场 markup",
         )
         tester.check(
-            "app.js wires the Toy 广场 proxy and launch cards",
+            "app.js wires the Toy 广场 proxy, launcher protocol and browser fallback",
             "/api/toys" in js and "function loadToys" in js and "function toyCardHtml" in js
-            and "data-toy-mode" in html,
-            "expected Toy 广场 loader + card renderer",
+            and "data-toy-mode" in html and "bilitoy://open?url=" in js
+            and "启动器启动" in js and "B 站打开" in js,
+            "expected Toy 广场 loader + launcher protocol + browser fallback",
         )
         status, _, _, _ = call("GET", "/does-not-exist.txt")
         tester.check("unknown static path -> 404", status == 404, str(status))

@@ -127,6 +127,12 @@
     return safe;
   }
 
+  /** Open a Toy through BiliToyLauncher's bilitoy:// protocol handler. */
+  function launcherUrl(value) {
+    const safe = safeUrl(value);
+    return safe ? 'bilitoy://open?url=' + encodeURIComponent(safe) : '';
+  }
+
   /** API paths are relative to the current page directory (prefix-safe under e.g.
       https://host/project/toy-hub/). Leading slashes are stripped on purpose. */
   function apiUrl(path) {
@@ -667,6 +673,7 @@
     const toyId = String(toy && toy.id != null ? toy.id : '');
     const title = toy && toy.title ? toy.title : (toyId || '未命名 Toy');
     const url = safeUrl(toy && toy.url);
+    const launcher = launcherUrl(toy && toy.url);
     const poster = safeUrl((toy && (toy.poster_url || toy.poster)) || '');
     const category = toy && toy.category ? String(toy.category) : '';
     const categoryLabel = TOY_CATEGORY_LABELS[category] || category || 'Toy';
@@ -678,12 +685,19 @@
         ? `<img src="${esc(poster)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" data-fallback="hide">`
         : ''
     }`;
-    const posterBlock = url
-      ? `<a class="fav-card__poster" href="${esc(url)}" target="_blank" rel="noopener noreferrer" aria-label="启动 ${esc(title)}">${posterInner}</a>`
+    const posterBlock = launcher
+      ? `<a class="fav-card__poster" href="${esc(launcher)}" aria-label="在启动器中启动 ${esc(title)}" title="在 BiliToyLauncher 中打开（支持判定改写生效）">${posterInner}</a>`
       : `<div class="fav-card__poster">${posterInner}</div>`;
-    const openButton = url
-      ? `<a class="btn btn--primary btn--sm" href="${esc(url)}" target="_blank" rel="noopener noreferrer">${icon('external')}<span>启动</span></a>`
-      : `<span class="btn btn--ghost btn--sm" aria-disabled="true">链接无效</span>`;
+    let actions = '';
+    if (launcher) {
+      actions += `<a class="btn btn--primary btn--sm" href="${esc(launcher)}" title="在 BiliToyLauncher 中打开（齿轮与支持判定改写生效）">${icon('play')}<span>启动器启动</span></a>`;
+    }
+    if (url) {
+      actions += `<a class="btn btn--ghost btn--sm" href="${esc(url)}" target="_blank" rel="noopener noreferrer" title="在浏览器中打开 B 站 Toy 页面（不带启动器改写）">${icon('external')}<span>B 站打开</span></a>`;
+    }
+    if (!actions) {
+      actions = `<span class="btn btn--ghost btn--sm" aria-disabled="true">链接无效</span>`;
+    }
     return `<article class="fav-card panel">
       ${posterBlock}
       <div class="fav-card__body">
@@ -693,7 +707,7 @@
         </div>
         <h3 class="fav-card__title">${esc(title)}</h3>
         <p class="fav-card__id" title="${esc(toyId)}">${esc(toyId)}${plays ? ' · 游玩 ' + esc(formatPlays(plays)) : ''}</p>
-        <div class="fav-card__foot">${openButton}</div>
+        <div class="fav-card__foot">${actions}</div>
       </div>
     </article>`;
   }

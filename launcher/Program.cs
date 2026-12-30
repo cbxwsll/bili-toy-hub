@@ -1,9 +1,12 @@
+using System.Threading;
 using System.Windows.Forms;
 
 namespace ToyLauncher;
 
 internal static class Program
 {
+    private const string SingleInstanceName = "BiliToyLauncher.SingleInstance";
+
     [STAThread]
     private static void Main(string[] args)
     {
@@ -20,11 +23,36 @@ internal static class Program
         };
 
         string? selfTestUrl = Environment.GetEnvironmentVariable("BILITOY_SELFTEST_URL");
+        string? launchUrl = null;
         for (var i = 0; i < args.Length; i++)
         {
             if (string.Equals(args[i], "--selftest", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
             {
                 selfTestUrl = args[i + 1];
+            }
+            else if (string.Equals(args[i], "--open", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+            {
+                if (LauncherProtocol.TryNormalizeToyUrl(args[i + 1], out var normalized))
+                {
+                    launchUrl = normalized;
+                }
+                else
+                {
+                    Logger.Error("MAIN invalid --open URL: " + args[i + 1]);
+                }
+                i++;
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(launchUrl))
+        {
+            foreach (var argument in args)
+            {
+                if (LauncherProtocol.TryParseProtocol(argument, out var protocolUrl))
+                {
+                    launchUrl = protocolUrl;
+                    break;
+                }
             }
         }
 
@@ -45,10 +73,21 @@ internal static class Program
             }
         }
 
-        Logger.Info("MAIN start selftest=" + (string.IsNullOrWhiteSpace(selfTestUrl) ? "(none)" : selfTestUrl));
+        using var mutex = new Mutex(true, SingleInstanceName, out var createdNew);
+        if (!createdNew)
+        {
+            LauncherProtocol.SendToRunningInstance(launchUrl);
+            Logger.Info("MAIN forwarded to running instance launch=" + (string.IsNullOrWhiteSpace(launchUrl) ? "(none)" : launchUrl));
+            return;
+        }
+
+        LauncherProtocol.Register();
+        Logger.Info(
+            "MAIN start selftest=" + (string.IsNullOrWhiteSpace(selfTestUrl) ? "(none)" : selfTestUrl) +
+            " launch=" + (string.IsNullOrWhiteSpace(launchUrl) ? "(none)" : launchUrl));
         try
         {
-            Application.Run(new MainForm(selfTestUrl));
+            Application.Run(new MainForm(selfTestUrl, launchUrl));
         }
         catch (Exception ex)
         {

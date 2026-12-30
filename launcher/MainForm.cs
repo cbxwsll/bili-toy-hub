@@ -38,8 +38,10 @@ internal sealed class MainForm : Form
     private readonly BiliApi _api = new();
     private readonly HubClient _hub;
     private readonly string? _selfTestUrl;
+    private readonly string? _launchUrl;
     private readonly bool _selfTestMode;
     private readonly HashSet<string> _seenStatus = new(StringComparer.Ordinal);
+    private readonly System.Windows.Forms.Timer _pendingLaunchTimer = new() { Interval = 500 };
 
     private CoreWebView2Environment? _environment;
     private bool _initialized;
@@ -47,9 +49,10 @@ internal sealed class MainForm : Form
     private bool _selfTestFinishing;
     private System.Windows.Forms.Timer? _selfTestTimer;
 
-    public MainForm(string? selfTestUrl)
+    public MainForm(string? selfTestUrl, string? launchUrl = null)
     {
         _selfTestUrl = selfTestUrl;
+        _launchUrl = launchUrl;
         _selfTestMode = !string.IsNullOrWhiteSpace(selfTestUrl);
         _hub = new HubClient(Path.Combine(AppPaths.DataDir, "hub.json"));
 
@@ -124,7 +127,12 @@ internal sealed class MainForm : Form
 
         Resize += (_, _) => LayoutChildren();
         Shown += OnShown;
-        FormClosed += (_, _) => _selfTestTimer?.Stop();
+        _pendingLaunchTimer.Tick += (_, _) => PickUpPendingLaunch();
+        FormClosed += (_, _) =>
+        {
+            _selfTestTimer?.Stop();
+            _pendingLaunchTimer.Stop();
+        };
 
         _uiReady = true;
         LayoutChildren();
@@ -214,6 +222,11 @@ internal sealed class MainForm : Form
             {
                 StartSelfTest();
             }
+            else if (!string.IsNullOrWhiteSpace(_launchUrl))
+            {
+                await OpenToyWithAccountAsync(_launchUrl);
+            }
+            _pendingLaunchTimer.Start();
         }
         catch (Exception ex)
         {
@@ -321,6 +334,67 @@ internal sealed class MainForm : Form
         _dashboard.Visible = true;
         LayoutChildren();
         Text = "sky林 · TOY HUB · BiliToy Launcher";
+    }
+
+    /// <summary>
+    /// A Toy launched from the public Toy Hub web page. Read the launcher's
+    /// existing Bilibili session first (no login prompt) so the injected
+    /// account/support hooks can use it, then open the real Bilibili Toy page.
+    /// </summary>
+    private async Task OpenToyWithAccountAsync(string? url)
+    {
+        if (!LauncherProtocol.TryNormalizeToyUrl(url, out var toyUrl))
+        {
+            Logger.Error("OpenToyWithAccount invalid URL: " + (url ?? string.Empty));
+            return;
+        }
+
+        try
+        {
+            var account = await GetAccountAsync();
+            Logger.Info(
+                "LAUNCH_ACCOUNT " +
+                (account.isLogin ? account.uname + " (" + account.mid + ")" : "(not logged in)"));
+        }
+        catch (Exception ex)
+        {
+            Logger.Error("OpenToyWithAccount", ex);
+        }
+
+        OpenToy(toyUrl, string.Empty);
+    }
+
+    private async void PickUpPendingLaunch()
+    {
+        var file = LauncherProtocol.PendingLaunchFile;
+        if (!File.Exists(file))
+        {
+            return;
+        }
+
+        string text;
+        try
+        {
+            text = File.ReadAllText(file).Trim();
+            File.Delete(file);
+        }
+        catch
+        {
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            if (WindowState == FormWindowState.Minimized)
+            {
+                WindowState = FormWindowState.Normal;
+            }
+            Activate();
+            BringToFront();
+            return;
+        }
+
+        await OpenToyWithAccountAsync(text);
     }
 
     private void OpenToy(string? url, string? title)

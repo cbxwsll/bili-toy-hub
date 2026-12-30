@@ -285,7 +285,7 @@
             <div class="view-head__copy">
               <p class="eyebrow">TOY PLAZA <span class="slash">//</span> 实时广场</p>
               <h1 class="view-title" id="toysTitle">Toy 广场 <span class="count-badge" id="toyTotal">0</span></h1>
-              <p class="view-sub">实时读取 B 站 Toy 广场的全部公开作品，点开即可启动。无需登录即可浏览；登录后才会用到收藏、云存档与账户联合。</p>
+              <p class="view-sub">实时读取 B 站 Toy 广场的全部公开作品。「启动器启动」会调用本机 BiliToyLauncher（齿轮与支持判定改写生效）；「B 站打开」直接在浏览器进入。无需登录即可浏览；登录只用于收藏、云存档与账户。</p>
             </div>
             <button class="btn btn--ghost btn--sm" type="button" id="toysRefresh"><svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg><span>刷新</span></button>
           </header>
@@ -312,6 +312,7 @@
               <span id="toysInfo">正在加载 Toy 广场…</span>
               <span class="toys-source">B 站 Toy 实时接口</span>
             </div>
+            <p class="hint toys-hint">首次使用「启动器启动」前，请先运行过一次 BiliToyLauncher（它会注册 bilitoy:// 协议）。没有安装启动器时请用「B 站打开」；未登录 B 站也不会阻止启动，支持判定仍可改写。</p>
           </section>
 
           <div class="fav-grid" id="toysGrid"></div>

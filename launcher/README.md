@@ -20,11 +20,22 @@ dotnet build ToyLauncher.csproj -c Release
 - Toy Hub：`https://skylin.xin/project/toy-hub`（可在 Hub 面板里修改）
 - 站点账号登录基址：自动从 `/project/...` 推导为站点根；本地 `:8788` 时等于 Hub 基址
 
+## 从网页 Toy 广场启动
+
+- 网页上的「启动器启动」使用自定义协议：
+  `bilitoy://open?url=<percent-encoded https://www.bilibili.com/toy/...>`
+- 启动器首次运行会在当前用户注册该协议（`HKCU\Software\Classes\bilitoy`，无需管理员）；协议只接受 `bilibili.com` 下的 `/toy/` 链接。
+- 启动器是单实例：如果已经开着，网页点击会把请求转发给现有窗口；否则启动新窗口。
+- 打开前会先用启动器 WebView2 里已有的 B 站登录态读取账号资料（不会弹出 B 站登录要求）；未登录也会照常打开，Toy 的真实账号资料按未登录处理，**支持判定改写仍然生效**。
+- 普通浏览器打开 Toy 时没有启动器注入；网页上保留了「B 站打开」作为未安装启动器时的备选。
+
 ## 主要文件
 
 | 文件 | 作用 |
 | --- | --- |
 | `MainForm.cs` | 窗口、WebView2、桥接、打开作品、权限 / Hub 请求处理 |
+| `Program.cs` | 单实例、`bilitoy://` 协议解析、`--open` / 自测入口 |
+| `Protocol.cs` | `bilitoy://` 注册、B 站 Toy URL 校验、向已运行实例转发 |
 | `HubClient.cs` | 站点账号登录 / 注册 / 状态、Toy Hub 收藏、云存档、B 站登录与联合 |
 | `BiliApi.cs` | Toy 广场 / 搜索 / 推荐 / 每周接口 |
 | `web/app.js` | 搜索页、收藏、云存档、Hub 面板、首次免责声明、支持提示 |
