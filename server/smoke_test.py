@@ -214,6 +214,167 @@ class FakeChatApp:
 
 
 # --------------------------------------------------------------------------- #
+# Fake Bilibili Toy plaza (stand-in for api.bilibili.com/x/toy/plaza/*)
+# --------------------------------------------------------------------------- #
+class FakeBiliToy:
+    """In-memory Bilibili Toy plaza for the public /api/toys proxy tests."""
+
+    def __init__(self):
+        self.items = self._make_items()
+        self.requests = []
+        self.lock = threading.Lock()
+        self._stopped = False
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), self._make_handler())
+        self.httpd.daemon_threads = True
+        self.base = "http://127.0.0.1:{}".format(self.httpd.server_address[1])
+        self.thread = threading.Thread(
+            target=self.httpd.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True
+        )
+        self.thread.start()
+
+    @staticmethod
+    def _make_items():
+        categories = ["GAME", "TOOL", "INTERACTIVE_PLAY", "GUIDE", "COLLECTION", "TEST", "OTHER"]
+        items = []
+        for index in range(30):
+            number = index + 1
+            items.append(
+                {
+                    "id": 71000000000000 + index,
+                    "title": "Toy {} 测试作品".format(number),
+                    "poster_url": "https://i0.hdslb.com/bfs/static/toy/app/test{}/poster.jpg".format(number),
+                    "url": "https://www.bilibili.com/toy/test{}/index.html".format(number),
+                    "category": categories[index % len(categories)],
+                    "user_info": {
+                        "mid": 2000 + index,
+                        "name": "作者{}".format(number),
+                        "face": "https://i0.hdslb.com/bfs/face/test{}.jpg".format(number),
+                    },
+                    "play_count": 10000 + index,
+                    "version": index + 1,
+                }
+            )
+        return items
+
+    def stop(self):
+        if self._stopped:
+            return
+        self._stopped = True
+        try:
+            self.httpd.shutdown()
+        finally:
+            self.httpd.server_close()
+
+    def _make_handler(self):
+        app = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def _send(self, status, payload):
+                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                parsed = urllib.parse.urlparse(self.path)
+                params = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+
+                def first(key, default=""):
+                    values = params.get(key)
+                    return values[0] if values else default
+
+                with app.lock:
+                    app.requests.append(self.path)
+
+                if parsed.path == "/x/toy/plaza/category":
+                    category = first("category", "ALL").upper()
+                    try:
+                        page = max(1, int(first("pn", "1")))
+                        size = max(1, int(first("ps", "24")))
+                    except ValueError:
+                        return self._send(400, {"code": -400, "message": "bad page"})
+                    items = app.items if category == "ALL" else [
+                        item for item in app.items if item["category"] == category
+                    ]
+                    start = (page - 1) * size
+                    return self._send(
+                        200,
+                        {
+                            "code": 0,
+                            "message": "OK",
+                            "data": {"list": items[start:start + size], "pn": page, "ps": size, "total": len(items)},
+                        },
+                    )
+
+                if parsed.path == "/x/toy/plaza/search":
+                    keyword = first("keyword", "")
+                    if keyword == "__error__":
+                        return self._send(500, {"code": -500, "message": "fake upstream failure"})
+                    try:
+                        page = max(1, int(first("pn", "1")))
+                        size = max(1, int(first("ps", "24")))
+                    except ValueError:
+                        return self._send(400, {"code": -400, "message": "bad page"})
+                    items = [item for item in app.items if keyword.lower() in item["title"].lower()]
+                    start = (page - 1) * size
+                    return self._send(
+                        200,
+                        {
+                            "code": 0,
+                            "message": "OK",
+                            "data": {"list": items[start:start + size], "pn": page, "ps": size, "total": len(items)},
+                        },
+                    )
+
+                if parsed.path == "/x/toy/plaza/recommend":
+                    try:
+                        page = max(1, int(first("page", "1")))
+                    except ValueError:
+                        page = 1
+                    start = (page - 1) * 12
+                    return self._send(
+                        200,
+                        {
+                            "code": 0,
+                            "message": "OK",
+                            "data": {
+                                "show_date": "2026-12-30",
+                                "list": app.items[start:start + 12],
+                                "fixed_head_count": 0,
+                                "daily_recommends": [],
+                            },
+                        },
+                    )
+
+                if parsed.path == "/x/toy/plaza/weekly":
+                    return self._send(
+                        200,
+                        {
+                            "code": 0,
+                            "message": "OK",
+                            "data": {
+                                "edition_no": 7,
+                                "status": 1,
+                                "published_at": 0,
+                                "items": app.items[:5],
+                                "item_count": 5,
+                            },
+                        },
+                    )
+
+                return self._send(404, {"code": -404, "message": "not found"})
+
+        return Handler
+
+
+# --------------------------------------------------------------------------- #
 # Test helpers
 # --------------------------------------------------------------------------- #
 class Tester:
@@ -287,6 +448,7 @@ def main():
     db_path = data_dir / "toyhub.db"
 
     fake = FakeChatApp()
+    bili = FakeBiliToy()
 
     def db_exec(sql, params=()):
         conn = sqlite3.connect(str(db_path), timeout=10)
@@ -318,6 +480,7 @@ def main():
             "TOY_HUB_DATA": str(data_dir),
             "TOY_HUB_SUPPORT": str(support_path),
             "TOY_HUB_AUTH_BASE": fake.base,
+            "TOY_HUB_BILI_BASE": bili.base,
             "PYTHONIOENCODING": "utf-8",
             "PYTHONUTF8": "1",
         }
@@ -335,6 +498,7 @@ def main():
     print("  python    : {}".format(sys.executable))
     print("  toyhub    : {}".format(BASE))
     print("  fake auth : {}".format(fake.base))
+    print("  fake bili : {}".format(bili.base))
     print("  data      : {}".format(data_dir))
 
     passed = False
@@ -385,6 +549,18 @@ def main():
         )
         tester.check("app.js derives an empty nickname from the email local part (<=20 chars)", "split('@')[0].slice(0, 20)" in js and "body.nickname" in js)
         tester.check("app.js no longer uses the removed local toyhub_session flow", "toyhub_session" not in js)
+        tester.check(
+            "index exposes the public Toy 广场 as the landing view",
+            'data-tab="toys"' in html and 'id="view-toys"' in html and 'id="toysGrid"' in html
+            and 'id="guestPlazaBtn"' in html,
+            "expected public Toy 广场 markup",
+        )
+        tester.check(
+            "app.js wires the Toy 广场 proxy and launch cards",
+            "/api/toys" in js and "function loadToys" in js and "function toyCardHtml" in js
+            and "data-toy-mode" in html,
+            "expected Toy 广场 loader + card renderer",
+        )
         status, _, _, _ = call("GET", "/does-not-exist.txt")
         tester.check("unknown static path -> 404", status == 404, str(status))
         status, _, _, _ = call("GET", "/%2e%2e/server.py")
@@ -870,7 +1046,93 @@ def main():
         tester.check("server still healthy", status == 200 and payload.get("ok") is True, str(status))
 
         # ------------------------------------------------------------------ #
-        tester.section("9. site account centre unavailable")
+        tester.section("9. Toy 广场 proxy (fake Bilibili upstream)")
+        status, headers, payload, _ = call("GET", "/api/toys")
+        tester.check(
+            "GET /api/toys -> 200 public JSON",
+            status == 200 and payload.get("ok") is True,
+            "{} {}".format(status, str(payload)[:120]),
+        )
+        tester.check(
+            "toy plaza defaults: category ALL, page 1, 24/page",
+            payload.get("mode") == "category" and payload.get("category") == "ALL"
+            and payload.get("page") == 1 and payload.get("page_size") == 24,
+            str(payload)[:150],
+        )
+        items = payload.get("items") or []
+        tester.check(
+            "toy plaza returns normalized public items",
+            len(items) == 24
+            and all(field in items[0] for field in ("id", "title", "url", "poster_url", "category", "author", "play_count")),
+            str(items[:1]),
+        )
+        tester.check(
+            "toy plaza total/has_more",
+            payload.get("total") == 30 and payload.get("has_more") is True,
+            str(payload)[:150],
+        )
+        first_id = items[0]["id"]
+        status, _, page2, _ = call("GET", "/api/toys?mode=category&category=ALL&page=2&page_size=6")
+        tester.check(
+            "toy plaza pagination",
+            status == 200 and len(page2.get("items") or []) == 6
+            and page2["items"][0]["id"] != first_id and page2.get("has_more") is True,
+            str(status),
+        )
+        status, _, game, _ = call("GET", "/api/toys?mode=category&category=GAME&page=1&page_size=50")
+        tester.check(
+            "toy plaza category filter",
+            status == 200 and bool(game.get("items"))
+            and all(item["category"] == "GAME" for item in game["items"]),
+            str(status),
+        )
+        with bili.lock:
+            upstream_paths = list(bili.requests)
+        tester.check(
+            "proxy forwards category/page/size to Bilibili",
+            any("/x/toy/plaza/category" in path and "category=GAME" in path and "ps=48" in path
+                for path in upstream_paths),
+            str(upstream_paths[-3:]),
+        )
+        status, _, found, _ = call("GET", "/api/toys?mode=search&keyword=Toy%2030&page=1&page_size=24")
+        tester.check(
+            "toy plaza search",
+            status == 200 and found.get("total") == 1 and found["items"][0]["title"].startswith("Toy 30"),
+            str(found.get("total")),
+        )
+        status, _, rec, _ = call("GET", "/api/toys?mode=recommend&page=1")
+        tester.check(
+            "toy plaza recommend",
+            status == 200 and len(rec.get("items") or []) == 12 and rec.get("has_more") is True,
+            str(status),
+        )
+        status, _, weekly, _ = call("GET", "/api/toys?mode=weekly")
+        tester.check(
+            "toy plaza weekly",
+            status == 200 and weekly.get("edition_no") == 7
+            and len(weekly.get("items") or []) == 5 and weekly.get("has_more") is False,
+            str(status),
+        )
+        status, _, err, _ = call("GET", "/api/toys?mode=search&keyword=__error__")
+        tester.check(
+            "toy plaza upstream failure -> 502 JSON",
+            status == 502 and err.get("ok") is False,
+            "{} {}".format(status, str(err)[:120]),
+        )
+        status, _, bad, _ = call("GET", "/api/toys?mode=category&category=NOPE")
+        tester.check("toy plaza invalid category -> 400", status == 400 and bad.get("ok") is False, str(status))
+        status, _, bad, _ = call("GET", "/api/toys?mode=NOPE")
+        tester.check("toy plaza invalid mode -> 400", status == 400 and bad.get("ok") is False, str(status))
+        status, _, bad, _ = call("GET", "/api/toys?mode=search")
+        tester.check("toy plaza search without keyword -> 400", status == 400 and bad.get("ok") is False, str(status))
+        status, headers, _, _ = call("GET", "/api/toys")
+        tester.check(
+            "toy plaza has CORS and no-store",
+            headers.get("Access-Control-Allow-Origin") == "*" and headers.get("Cache-Control") == "no-store",
+        )
+
+        # ------------------------------------------------------------------ #
+        tester.section("10. site account centre unavailable")
         fake.stop()
         status, _, payload, _ = call("GET", "/api/auth/me", token=token1)
         tester.check(
@@ -896,6 +1158,10 @@ def main():
         passed = True
 
     finally:
+        try:
+            bili.stop()
+        except Exception:
+            pass
         try:
             fake.stop()
         except Exception:

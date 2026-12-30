@@ -1802,3 +1802,77 @@ input:focus {
   border-radius: 2px;
   color: var(--ink);
 }
+
+/* Toy plaza (public landing view) ------------------------------------------ */
+.auth-back {
+  width: 100%;
+  max-width: 480px;
+  margin-top: 14px;
+  text-align: center;
+}
+
+.toys-toolbar { margin-bottom: 18px; }
+.toys-search {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.toys-search .btn { min-height: 40px; }
+.toys-search__input {
+  flex: 1 1 260px;
+  min-width: 0;
+  height: 40px;
+  padding: 0 13px;
+  border: 1px solid var(--hair);
+  border-radius: 2px;
+  background: var(--paper2);
+  color: var(--ink);
+  font: inherit;
+}
+.toys-search__input:focus {
+  outline: none;
+  border-color: var(--ink);
+  box-shadow: 3px 3px 0 rgba(20, 18, 16, 0.12);
+}
+.toys-search__input::placeholder { color: var(--ink-soft); }
+
+.toy-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 14px;
+}
+.toy-filters .btn { border-radius: 999px; }
+.toy-filters .btn.is-active {
+  color: var(--paper);
+  background: var(--ink);
+  border-color: var(--ink);
+}
+.toy-filters .btn.is-active:hover {
+  color: var(--paper);
+  background: var(--ink);
+  border-color: var(--ink);
+}
+
+.toys-info {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px 14px;
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--hair);
+  color: var(--ink-soft);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  letter-spacing: 0.04em;
+}
+.toys-source { color: var(--dim); }
+
+.toy-more {
+  display: flex;
+  justify-content: center;
+  margin-top: 18px;
+}
+.toy-more .btn { min-width: 180px; }

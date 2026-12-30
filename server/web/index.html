@@ -132,6 +132,7 @@
   <!-- Inline SVG sprite: no external assets, no icon fonts, no CDN. -->
   <svg class="svg-sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false">
     <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5.2v13.6L19 12 8 5.2z"/></symbol>
     <symbol id="i-star" viewBox="0 0 24 24"><path d="M12 3.6l2.6 5.3 5.9.8-4.3 4.1 1 5.8-5.2-2.8-5.2 2.8 1-5.8-4.3-4.1 5.9-.8L12 3.6z"/></symbol>
     <symbol id="i-cloud" viewBox="0 0 24 24"><path d="M7.2 18.5h10.3a4 4 0 0 0 .7-7.9 5.6 5.6 0 0 0-10.9-1.2 4.6 4.6 0 0 0-.1 9.1z"/><path d="M12 11.2v5.2M9.8 14.2l2.2-2.2 2.2 2.2"/></symbol>
     <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8.2" r="3.8"/><path d="M4.5 20.2c0-3.7 3.2-6.2 7.5-6.2s7.5 2.5 7.5 6.2"/></symbol>
@@ -156,7 +157,7 @@
 
   <header class="topbar">
     <div class="topbar__inner">
-      <a class="brand" href="#/overview" aria-label="TOY // HUB，返回概览">
+      <a class="brand" href="#/toys" aria-label="sky林 Toy Hub，返回 Toy 广场">
         <span class="brand__mark" aria-hidden="true">
           <svg viewBox="0 0 40 40" width="34" height="34" fill="none">
             <polygon points="20,2.5 35.5,11.3 35.5,28.7 20,37.5 4.5,28.7 4.5,11.3" stroke="#141210" stroke-width="1.5"/>
@@ -206,8 +207,9 @@
       <div class="auth__hero">
         <p class="eyebrow">SELF-HOSTED COMPANION <span class="slash">//</span> BILITOY LAUNCHER</p>
         <h1 id="authHeroTitle">把玩具收藏、云存档与 B 站身份，<br><em>收进同一个节点。</em></h1>
-        <p class="auth__lead">BiliToy Hub 是 Bilibili Toy 启动器的自托管配套服务。邮箱账号使用站点统一账户（skylin.xin），B 站账号可以先独立存在；绑定后，用任意一种方式登录都会进入同一个账户。</p>
+        <p class="auth__lead">Toy 广场无需登录即可浏览并启动 B 站 Toy。登录站点账号（skylin.xin）后，才会用到收藏同步、云存档与 B 站账号联合；邮箱账号与 B 站账号绑定后，用任意方式登录都会进入同一个账户。</p>
         <ul class="auth__chips" aria-label="主要功能">
+          <li><svg class="icon" aria-hidden="true"><use href="#i-play"></use></svg>实时 Toy 广场</li>
           <li><svg class="icon" aria-hidden="true"><use href="#i-star"></use></svg>收藏同步</li>
           <li><svg class="icon" aria-hidden="true"><use href="#i-cloud"></use></svg>云存档</li>
           <li><svg class="icon" aria-hidden="true"><use href="#i-link"></use></svg>B 站账号联合</li>
@@ -259,21 +261,72 @@
 
         <p class="auth-card__foot">本页登录使用站点统一账户（skylin.xin），Toy Hub 不保存你的密码。B 站账号可在启动器中直接登录；绑定后两种方式会进入同一个账户。</p>
       </div>
+
+      <p class="auth-back"><button class="linklike" id="guestPlazaBtn" type="button">← 不登录，先逛 Toy 广场</button></p>
     </section>
 
     <!-- Logged-in console. -->
     <section class="app" id="appView" hidden>
       <div class="app__bar">
         <nav class="tabs" id="tabs" aria-label="功能分区">
-          <a class="tabs__item" href="#/overview" data-tab="overview"><svg class="icon" aria-hidden="true"><use href="#i-grid"></use></svg><span>概览</span></a>
-          <a class="tabs__item" href="#/favorites" data-tab="favorites"><svg class="icon" aria-hidden="true"><use href="#i-star"></use></svg><span>收藏</span><span class="tabs__count" id="tabCountFavorites" hidden></span></a>
-          <a class="tabs__item" href="#/cloud" data-tab="cloud"><svg class="icon" aria-hidden="true"><use href="#i-cloud"></use></svg><span>云存档</span><span class="tabs__count" id="tabCountCloud" hidden></span></a>
-          <a class="tabs__item" href="#/account" data-tab="account"><svg class="icon" aria-hidden="true"><use href="#i-user"></use></svg><span>账户</span><span class="tabs__count" id="tabCountBili" hidden></span></a>
+          <a class="tabs__item" href="#/toys" data-tab="toys"><svg class="icon" aria-hidden="true"><use href="#i-play"></use></svg><span>Toy 广场</span></a>
+          <a class="tabs__item" href="#/overview" data-tab="overview" data-auth-required="1"><svg class="icon" aria-hidden="true"><use href="#i-grid"></use></svg><span>概览</span></a>
+          <a class="tabs__item" href="#/favorites" data-tab="favorites" data-auth-required="1"><svg class="icon" aria-hidden="true"><use href="#i-star"></use></svg><span>收藏</span><span class="tabs__count" id="tabCountFavorites" hidden></span></a>
+          <a class="tabs__item" href="#/cloud" data-tab="cloud" data-auth-required="1"><svg class="icon" aria-hidden="true"><use href="#i-cloud"></use></svg><span>云存档</span><span class="tabs__count" id="tabCountCloud" hidden></span></a>
+          <a class="tabs__item" href="#/account" data-tab="account" data-auth-required="1"><svg class="icon" aria-hidden="true"><use href="#i-user"></use></svg><span>账户</span><span class="tabs__count" id="tabCountBili" hidden></span></a>
           <a class="tabs__item" href="#/support" data-tab="support"><svg class="icon" aria-hidden="true"><use href="#i-support"></use></svg><span>支持</span></a>
         </nav>
       </div>
 
       <div class="app__body">
+        <!-- Toy plaza (public landing view) -->
+        <section class="view" id="view-toys" data-view="toys" hidden aria-labelledby="toysTitle">
+          <header class="view-head">
+            <div class="view-head__copy">
+              <p class="eyebrow">TOY PLAZA <span class="slash">//</span> 实时广场</p>
+              <h1 class="view-title" id="toysTitle">Toy 广场 <span class="count-badge" id="toyTotal">0</span></h1>
+              <p class="view-sub">实时读取 B 站 Toy 广场的全部公开作品，点开即可启动。无需登录即可浏览；登录后才会用到收藏、云存档与账户联合。</p>
+            </div>
+            <button class="btn btn--ghost btn--sm" type="button" id="toysRefresh"><svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg><span>刷新</span></button>
+          </header>
+
+          <section class="panel panel--padded toys-toolbar" aria-label="筛选 Toy">
+            <form class="toys-search" id="toysSearchForm" role="search">
+              <input class="toys-search__input" id="toysKeyword" type="search" placeholder="搜索 Toy 标题或作者，例如：测试、工具、还原" maxlength="80" autocomplete="off" aria-label="搜索 Toy">
+              <button class="btn btn--primary btn--sm" type="submit"><svg class="icon" aria-hidden="true"><use href="#i-arrow-right"></use></svg><span>搜索</span></button>
+              <button class="btn btn--ghost btn--sm" type="button" id="toysClear" hidden>清空</button>
+            </form>
+            <div class="toy-filters" id="toyFilters" role="group" aria-label="Toy 分类与榜单">
+              <button class="btn btn--ghost btn--sm is-active" type="button" data-toy-mode="category" data-category="ALL">全部</button>
+              <button class="btn btn--ghost btn--sm" type="button" data-toy-mode="category" data-category="GAME">游戏</button>
+              <button class="btn btn--ghost btn--sm" type="button" data-toy-mode="category" data-category="INTERACTIVE_PLAY">互动玩法</button>
+              <button class="btn btn--ghost btn--sm" type="button" data-toy-mode="category" data-category="TOOL">工具</button>
+              <button class="btn btn--ghost btn--sm" type="button" data-toy-mode="category" data-category="TEST">测试</button>
+              <button class="btn btn--ghost btn--sm" type="button" data-toy-mode="category" data-category="GUIDE">攻略</button>
+              <button class="btn btn--ghost btn--sm" type="button" data-toy-mode="category" data-category="COLLECTION">合集</button>
+              <button class="btn btn--ghost btn--sm" type="button" data-toy-mode="category" data-category="OTHER">其他</button>
+              <button class="btn btn--ghost btn--sm" type="button" data-toy-mode="recommend">每日推荐</button>
+              <button class="btn btn--ghost btn--sm" type="button" data-toy-mode="weekly">每周精选</button>
+            </div>
+            <div class="toys-info">
+              <span id="toysInfo">正在加载 Toy 广场…</span>
+              <span class="toys-source">B 站 Toy 实时接口</span>
+            </div>
+          </section>
+
+          <div class="fav-grid" id="toysGrid"></div>
+          <div class="toy-more">
+            <button class="btn btn--ghost" type="button" id="toysMore" hidden>加载更多</button>
+          </div>
+
+          <div class="empty panel" id="toysEmpty" hidden>
+            <span class="empty__icon"><svg class="icon" aria-hidden="true"><use href="#i-play"></use></svg></span>
+            <h2 id="toysEmptyTitle">暂时没有可显示的 Toy</h2>
+            <p id="toysEmptyText">刷新一下，或换个关键词 / 分类再试。</p>
+            <button class="btn btn--ghost btn--sm" type="button" id="toysRetry"><svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg><span>重新加载</span></button>
+          </div>
+        </section>
+
         <!-- Overview -->
         <section class="view" id="view-overview" data-view="overview" hidden aria-labelledby="overviewTitle">
           <header class="view-head">
@@ -310,6 +363,11 @@
                 <div><p class="eyebrow">QUICK ACCESS</p><h2 id="quickTitle">快捷入口</h2></div>
               </div>
               <div class="quick-grid">
+                <a class="quick-link" href="#/toys">
+                  <span class="quick-link__icon"><svg class="icon" aria-hidden="true"><use href="#i-play"></use></svg></span>
+                  <span class="quick-link__text"><strong>Toy 广场</strong><small>实时浏览 B 站全部公开 Toy</small></span>
+                  <svg class="icon quick-link__arrow" aria-hidden="true"><use href="#i-arrow-right"></use></svg>
+                </a>
                 <a class="quick-link" href="#/favorites">
                   <span class="quick-link__icon"><svg class="icon" aria-hidden="true"><use href="#i-star"></use></svg></span>
                   <span class="quick-link__text"><strong>我的收藏</strong><small>打开、查看与移除收藏</small></span>

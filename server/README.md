@@ -1,9 +1,10 @@
 # BiliToy Hub 服务端
 
-Bilibili Toy 启动器的自托管配套服务：站点统一账户登录、收藏、云存档、B 站账号独立登录与绑定合并，以及可选的支持作者页面。
+Bilibili Toy 启动器的自托管配套服务：公开 Toy 广场、站点统一账户登录、收藏、云存档、B 站账号独立登录与绑定合并，以及可选的支持作者页面。
 
 **没有任何使用门槛**：不需要邮箱验证码，不要求关注 / 点赞 / 投币 / 收藏 / 充电，也没有任何验证或任务解锁步骤。支持作者永远只是可选项。
 
+- 进入网页第一屏就是公开的 **Toy 广场**：实时读取 B 站 Toy 公开接口，按分类 / 搜索 / 推荐 / 每周分页浏览，点击即可在 B 站打开；浏览不需要登录。
 - 仅使用 Python 3 标准库（`http.server`、`sqlite3`、`secrets`、`urllib` 等），**零 pip 依赖**。
 - 邮箱身份完全交给**站点统一账户中心（chat-app）**：Toy Hub 不保存密码，也没有自己的邮箱会话表。
 - 前后端同源；前端资源与 Toy Hub API 使用相对 URL（可挂在反向代理前缀下），站点登录 / 注册 / 登出故意使用站点根绝对路径 `/api/auth/*`。
@@ -36,6 +37,7 @@ python server.py
 | `TOY_HUB_DATA` | `<server>/data` | 数据目录；数据库为 `<目录>/toyhub.db` |
 | `TOY_HUB_SUPPORT` | `<server>/support.json` | 支持页配置文件路径（可选） |
 | `TOY_HUB_AUTH_BASE` | `http://127.0.0.1:8080` | 站点统一账户中心（chat-app）基址；Toy Hub 通过 `<该地址>/api/auth/me` 校验邮箱身份 |
+| `TOY_HUB_BILI_BASE` | `https://api.bilibili.com` | 可选：Toy 广场代理访问的 B 站公开接口基址；测试 / 镜像时覆盖 |
 
 ### 数据路径
 
@@ -231,6 +233,7 @@ Cookie: skylin_sso=<cookie value>       # 请求只带 skylin_sso Cookie 时
 | GET | `/api/health` | `{ok, name:"BiliToy Hub", version:"2.0.0", time}` |
 | GET | `/api/stats` | `{ok, users, favorites, cloud_saves, bili_links}`；`users` = Toy Hub 见过的站点账户数（`email_users` 缓存）+ 独立 B 站身份数（`owner_key` 以 `b:` 开头的链接数） |
 | GET | `/api/support` | `{ok, webpage, project_url, bilibili, message}`，来自 `support.json` 或默认值 |
+| GET | `/api/toys` | 公开 Toy 广场代理；`mode/category/keyword/page/page_size`，返回归一化 `items/total/has_more`，无需认证 |
 | POST | `/api/bili/login` | 启动器断言 B 站身份并取得稳定 `bili_token`，见 3.3 |
 
 ### 身份
@@ -335,9 +338,9 @@ python smoke_test.py
 $env:TOY_HUB_TEST_PORT = "8790"; python smoke_test.py
 ```
 
-`smoke_test.py` 只用标准库：在测试进程内启动一个**假的站点账户中心**（实现 chat-app 的 `/api/auth/register|login|logout|me` 契约），再用当前 Python 启动 `server.py`（测试端口默认 `8789`、临时数据目录、临时 `support.json`、`TOY_HUB_AUTH_BASE` 指向假账户中心），然后用 `urllib` 跑完整流程，最后停止服务并清理临时目录。失败时返回非零退出码并打印服务端日志尾部。
+`smoke_test.py` 只用标准库：在测试进程内启动**假的站点账户中心**（实现 chat-app 的 `/api/auth/register|login|logout|me` 契约）和**假的 B 站 Toy 广场上游**（`/x/toy/plaza/*`），再用当前 Python 启动 `server.py`（测试端口默认 `8789`、临时数据目录、临时 `support.json`、`TOY_HUB_AUTH_BASE` / `TOY_HUB_BILI_BASE` 指向假上游），然后用 `urllib` 跑完整流程，最后停止服务并清理临时目录。失败时返回非零退出码并打印服务端日志尾部。
 
-覆盖内容（最近一次：**113 项全部通过**）：
+覆盖内容（最近一次：**130 项全部通过**）：
 
 1. `/api/health`、静态资源、相对资源路径、`apiUrl`/`siteAuthUrl` 用法、CORS 预检、路径穿越；Toy Hub 不再提供 `/api/auth/register|login|logout`。
 2. 假账户中心注册 / 重复邮箱 `409`；Toy Hub `/api/auth/me` 对 SSO Bearer、`skylin_sso` Cookie 的校验；无效 / 被吊销令牌返回 `401`。
@@ -347,7 +350,8 @@ $env:TOY_HUB_TEST_PORT = "8790"; python smoke_test.py
 6. 绑定合并：站点 SSO Bearer 与 Cookie 均可绑定；收藏并集（站点账户优先）、云存档并集（较新者胜）、`bili_links.owner_key` 移动、合并后两枚令牌解析到同一 `user.id`、第二个站点账户 `409`、B 站令牌不能绑定 / 解绑。
 7. 解绑：吊销被移除的 `bili_token`、其余关联与数据保留、幂等、别人的 `mid` → `409`、解绑后再 `/api/bili/login` 得到新的独立身份且不继承数据。
 8. 支持配置热读取（`webpage/project_url/bilibili/message`）与坏 JSON 回退、公开统计与数据库一致、错误格式、密码哈希不泄露。
-9. 假账户中心停机后：SSO 请求返回 `503`；已合并 / 独立 B 站令牌仍可用（不依赖 chat-app）；此时绑定返回 `503`。
+9. Toy 广场公开代理：默认分页、分类过滤、搜索、推荐、每周、数据归一化、CORS/no-store、上游传参、上游失败 `502`、非法分类 / 模式 / 空关键词 `400`；不需要登录。
+10. 假账户中心停机后：SSO 请求返回 `503`；已合并 / 独立 B 站令牌仍可用（不依赖 chat-app）；此时绑定返回 `503`。
 
 浏览器端（用 Caddy 风格代理 + 假 chat-app 的手工验证）也已跑通：在 `http://127.0.0.1:8794/project/toy-hub/` 下注册（空昵称派生）、登出、登录、`/api/auth/*` 走站点根、Toy Hub API 走前缀，收藏 / 云存档 / 合并数据与支持链接均正常。
 

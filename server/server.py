@@ -47,7 +47,7 @@ from datetime import datetime, timezone
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
 APP_NAME = "BiliToy Hub"
 VERSION = "2.0.0"
@@ -83,6 +83,19 @@ if not 1 <= PORT <= 65535:
 AUTH_BASE = (os.environ.get("TOY_HUB_AUTH_BASE") or "http://127.0.0.1:8080").strip().rstrip("/")
 AUTH_TIMEOUT = 6.0
 SSO_COOKIE = "skylin_sso"
+
+# Public Bilibili Toy plaza upstream.  Browsers cannot call api.bilibili.com
+# directly from this origin (CORS), so the public toy list is fetched here.
+BILI_BASE = (os.environ.get("TOY_HUB_BILI_BASE") or "https://api.bilibili.com").strip().rstrip("/")
+BILI_TIMEOUT = 12.0
+BILI_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+TOY_CATEGORIES = ("ALL", "GAME", "INTERACTIVE_PLAY", "TOOL", "TEST", "GUIDE", "COLLECTION", "OTHER")
+TOY_PAGE_SIZE_DEFAULT = 24
+TOY_PAGE_SIZE_MAX = 48
+TOY_SEARCH_MAX = 80
 
 MAX_BODY_BYTES = 2 * 1024 * 1024          # hard cap for any request body
 MAX_CLOUD_BYTES = 1024 * 1024             # 1 MiB serialized cloud payload
@@ -137,6 +150,88 @@ def maybe_int(value: str):
         except ValueError:
             pass
     return text
+
+
+# --------------------------------------------------------------------------- #
+# Bilibili Toy plaza (public, read-only upstream proxy)
+# --------------------------------------------------------------------------- #
+def bili_toy_json(path: str) -> dict:
+    """Fetch one public Bilibili Toy plaza endpoint (server-side, no cookies)."""
+    request = urllib.request.Request(
+        BILI_BASE + path,
+        headers={
+            "User-Agent": BILI_USER_AGENT,
+            "Referer": "https://www.bilibili.com/",
+            "Accept": "application/json, text/plain, */*",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=BILI_TIMEOUT) as response:
+            if response.status != 200:
+                raise ApiError(502, "B 站 Toy 接口暂时不可用")
+            raw = response.read(2 * 1024 * 1024 + 1)
+    except urllib.error.HTTPError:
+        raise ApiError(502, "B 站 Toy 接口暂时不可用")
+    except (urllib.error.URLError, TimeoutError, OSError):
+        raise ApiError(502, "无法连接 B 站 Toy 接口，请稍后再试")
+    if len(raw) > 2 * 1024 * 1024:
+        raise ApiError(502, "B 站 Toy 接口返回的数据过大")
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise ApiError(502, "B 站 Toy 接口返回了无法解析的数据")
+    if not isinstance(payload, dict) or payload.get("code") != 0:
+        raise ApiError(502, "B 站 Toy 接口返回了错误")
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        raise ApiError(502, "B 站 Toy 接口没有返回数据")
+    return data
+
+
+def _toy_text(value, limit: int) -> str:
+    if value is None:
+        return ""
+    return str(value).strip()[:limit]
+
+
+def normalize_toy(raw) -> dict | None:
+    """Keep only the public fields the web plaza needs."""
+    if not isinstance(raw, dict):
+        return None
+    toy_id = raw.get("id")
+    if toy_id is None:
+        toy_id = raw.get("toy_id")
+    title = _toy_text(raw.get("title"), 200)
+    url = _toy_text(raw.get("url"), 500)
+    if toy_id is None or not title or not url:
+        return None
+    try:
+        scheme = urlsplit(url).scheme.lower()
+    except ValueError:
+        return None
+    if scheme not in ("http", "https"):
+        return None
+
+    user = raw.get("user_info") if isinstance(raw.get("user_info"), dict) else {}
+
+    def as_int(value) -> int:
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return 0
+
+    return {
+        "id": toy_id,
+        "title": title,
+        "url": url,
+        "poster_url": _toy_text(raw.get("poster_url") or raw.get("poster") or "", 500),
+        "category": _toy_text(raw.get("category") or "", 40).upper(),
+        "author": _toy_text(user.get("name") or raw.get("author") or "", 80),
+        "author_mid": as_int(user.get("mid") or raw.get("author_mid") or 0),
+        "author_face": _toy_text(user.get("face") or raw.get("author_face") or "", 500),
+        "play_count": as_int(raw.get("play_count") or 0),
+        "version": as_int(raw.get("version") or 0),
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -815,6 +910,9 @@ class ToyHubHandler(BaseHTTPRequestHandler):
         if path == "/api/support":
             self._require_method(method, ("GET",))
             return self._api_support()
+        if path == "/api/toys":
+            self._require_method(method, ("GET",))
+            return self._api_toys()
 
         # Site-wide register / login / logout live in chat-app at the site-root
         # /api/auth/*; Toy Hub only exposes its unified identity endpoint.
@@ -887,6 +985,104 @@ class ToyHubHandler(BaseHTTPRequestHandler):
 
     def _api_support(self):
         self._send_json(200, {"ok": True, **load_support()})
+
+    def _api_toys(self):
+        """Public, read-only Toy plaza proxy (keeps Bilibili CORS off the browser)."""
+        query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+
+        def first(name: str, default: str = "") -> str:
+            values = query.get(name)
+            return values[0].strip() if values else default
+
+        def bounded_int(value: str, default: int, low: int, high: int) -> int:
+            try:
+                number = int(value)
+            except (TypeError, ValueError):
+                number = default
+            return max(low, min(high, number))
+
+        mode = first("mode", "category").lower() or "category"
+        if mode not in ("category", "search", "recommend", "weekly"):
+            raise ApiError(400, "无效的 Toy 广场模式")
+        page = bounded_int(first("page", "1"), 1, 1, 1000)
+        page_size = bounded_int(
+            first("page_size", str(TOY_PAGE_SIZE_DEFAULT)), TOY_PAGE_SIZE_DEFAULT, 1, TOY_PAGE_SIZE_MAX
+        )
+        category = "ALL"
+        keyword = ""
+        if mode == "category":
+            category = first("category", "ALL").upper() or "ALL"
+            if category not in TOY_CATEGORIES:
+                raise ApiError(400, "无效的 Toy 分类")
+        elif mode == "search":
+            keyword = first("keyword", "")
+            if not keyword:
+                raise ApiError(400, "请输入搜索关键词")
+            if len(keyword) > TOY_SEARCH_MAX:
+                raise ApiError(400, "搜索关键词过长")
+
+        if mode == "category":
+            upstream = "/x/toy/plaza/category?" + urlencode(
+                {"category": category, "pn": page, "ps": page_size}
+            )
+        elif mode == "search":
+            upstream = "/x/toy/plaza/search?" + urlencode(
+                {"keyword": keyword, "pn": page, "ps": page_size}
+            )
+        elif mode == "recommend":
+            upstream = "/x/toy/plaza/recommend?" + urlencode({"page": page, "days": 30})
+        else:
+            upstream = "/x/toy/plaza/weekly"
+
+        data = bili_toy_json(upstream)
+        raw_items = data.get("items") if mode == "weekly" else data.get("list")
+        if not isinstance(raw_items, list):
+            raw_items = []
+        items = []
+        for raw in raw_items:
+            toy = normalize_toy(raw)
+            if toy is not None:
+                items.append(toy)
+
+        def as_int(value, default: int = 0) -> int:
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                return default
+
+        if mode in ("category", "search"):
+            total = max(0, as_int(data.get("total"), len(items)))
+            upstream_page = as_int(data.get("pn"), page)
+            upstream_size = as_int(data.get("ps"), page_size)
+            if upstream_page >= 1:
+                page = upstream_page
+            if upstream_size >= 1:
+                page_size = upstream_size
+            has_more = page * page_size < total
+        elif mode == "recommend":
+            total = 0
+            has_more = len(items) > 0
+        else:
+            total = len(items)
+            has_more = False
+
+        payload = {
+            "ok": True,
+            "mode": mode,
+            "category": category if mode == "category" else "",
+            "keyword": keyword if mode == "search" else "",
+            "page": page,
+            "page_size": page_size,
+            "total": total,
+            "has_more": has_more,
+            "items": items,
+            "fetched_at": now_iso(),
+        }
+        if mode == "weekly" and data.get("edition_no") is not None:
+            payload["edition_no"] = data.get("edition_no")
+        if mode == "recommend" and data.get("show_date"):
+            payload["show_date"] = data.get("show_date")
+        self._send_json(200, payload)
 
     # ---- unified identity endpoint ----------------------------------------- #
     def _api_me(self):

@@ -40,7 +40,7 @@
 ## 文件
 
 - `launcher/`：C# 启动器；`web/inject.js` 是核心注入脚本；`tests/test-inject.cjs` 是注入逻辑单测；`HubClient.cs` 是 Toy Hub 客户端（登录 / 收藏 / 云存档 / B 站联合）。
-- `server/`：`server.py`（HTTP + SQLite）、`web/`（Toy Hub 网页）、`API.md`（接口）、`smoke_test.py`（113 项）、`ecosystem.config.cjs`、`Caddyfile.snippet`、`run_local.ps1`。
+- `server/`：`server.py`（HTTP + SQLite + Toy 广场代理）、`web/`（Toy Hub 网页）、`API.md`（接口）、`smoke_test.py`（130 项）、`ecosystem.config.cjs`、`Caddyfile.snippet`、`run_local.ps1`。
 - `start_local.ps1` / `start_launcher.bat`：本地开发与启动入口。
 - 公开部署相关：`server/Caddyfile.snippet`、`server/ecosystem.config.cjs`。
 
@@ -48,10 +48,11 @@
 
 - `launcher/tests/test-inject.cjs`：27 项全部通过（真实账号数据 / 权限弹窗 / 关注三连充电开关 / 混合开关 / 云存档原方法）。
 - `launcher`：`dotnet build -c Release` 通过（仅 WindowsBase 版本警告）。
-- `server/smoke_test.py`：113 passed, 0 failed（SSO Bearer/cookie、B 站独立登录、合并规则、409、令牌吊销、503、CORS、前缀安全等）。
+- `server/smoke_test.py`：130 passed, 0 failed（SSO Bearer/cookie、B 站独立登录、合并规则、409、令牌吊销、503、CORS、前缀安全，以及公开 Toy 广场代理的假 B 站上游测试等）。
 - 网页端用 headless 浏览器通过 Caddy 风格前缀验证过注册 / 退出 / 登录 / 收藏 / 云存档 / 支持页 / 前缀资源（服务端版本 2.0.0 交付说明记录）。
 - 公开部署已验证：`https://skylin.xin/project/toy-hub/` 返回 200，`/project/toy-hub` 308 到尾斜杠，`/api/health` 与 `/api/support` 正常，页面包含首次免责声明（`firstRunModal`）、GitHub 图标和页脚免责声明；站点 `/api/auth/me` 仍由 chat-app 处理（401）。
 - Toy Hub 首次访问免责声明与 GitHub 图标已加入服务端网页；启动器首次免责声明、GitHub 图标、Hub 面板与云存档按钮已接入。
+- 网页首屏已改为公开 Toy 广场：未登录进入即显示实时列表，支持分页、分类、搜索、每日推荐与每周精选，点击直达 B 站作品；登录只影响收藏 / 云存档 / 账户。
 
 ## 仍需人工确认
 

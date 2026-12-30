@@ -8,7 +8,18 @@
 (() => {
   'use strict';
 
-  const TABS = ['overview', 'favorites', 'cloud', 'account', 'support'];
+  const TABS = ['toys', 'overview', 'favorites', 'cloud', 'account', 'support'];
+  const TOY_PAGE_SIZE = 24;
+  const TOY_CATEGORY_LABELS = {
+    ALL: '全部',
+    GAME: '游戏',
+    INTERACTIVE_PLAY: '互动玩法',
+    TOOL: '工具',
+    TEST: '测试',
+    GUIDE: '攻略',
+    COLLECTION: '合集',
+    OTHER: '其他',
+  };
   const SUPPORT_FALLBACK = {
     webpage: 'https://skylin.xin/',
     project_url: 'https://github.com/cbxwsll/bili-toy-hub',
@@ -31,15 +42,29 @@
     stats: null,
     health: null,
     support: { ...SUPPORT_FALLBACK },
-    tab: 'overview',
+    tab: 'toys',
     authMode: 'login',
     modal: null,
+    toys: {
+      mode: 'category',
+      category: 'ALL',
+      keyword: '',
+      page: 1,
+      total: 0,
+      hasMore: false,
+      items: [],
+      loading: false,
+      loaded: false,
+      error: '',
+      editionNo: null,
+    },
   };
 
   let authBusy = false;
   let toastTimer = null;
   let favoritesSeq = 0;
   let cloudSeq = 0;
+  let toysSeq = 0;
   const loadState = { favorites: false, cloud: false };
 
   // ---------------------------------------------------------------- helpers
@@ -144,6 +169,13 @@
 
   function formatCount(n) {
     return String(Number(n) || 0);
+  }
+
+  function formatPlays(n) {
+    const num = Number(n) || 0;
+    if (num >= 100000000) return (num / 100000000).toFixed(1).replace(/\.0$/, '') + ' 亿';
+    if (num >= 10000) return (num / 10000).toFixed(1).replace(/\.0$/, '') + ' 万';
+    return String(num);
   }
 
   function safeFilename(name) {
@@ -363,13 +395,22 @@
     $('#appView').hidden = false;
     const user = state.user;
     const topbarUser = $('#topbarUser');
-    topbarUser.hidden = false;
-    topbarUser.textContent = displayNameOf(user);
-    topbarUser.title = (user && (user.email || user.mid)) || '';
-    $('#topbarAuthBtn').textContent = '退出登录';
+    if (user) {
+      topbarUser.hidden = false;
+      topbarUser.textContent = displayNameOf(user);
+      topbarUser.title = user.email || user.mid || '';
+    } else {
+      topbarUser.hidden = true;
+      topbarUser.textContent = '';
+      topbarUser.removeAttribute('title');
+    }
+    $('#topbarAuthBtn').textContent = user ? '退出登录' : '登录';
+    $$('.tabs__item').forEach((link) => {
+      link.hidden = !user && link.hasAttribute('data-auth-required');
+    });
   }
 
-  function resetToLoggedOut() {
+  function clearUserState() {
     state.ssoToken = null;
     state.user = null;
     state.biliLinks = [];
@@ -377,10 +418,22 @@
     state.cloud = [];
     state.favoritesCount = 0;
     state.cloudCount = 0;
-    closeModal();
     setTabCount('#tabCountFavorites', 0);
     setTabCount('#tabCountCloud', 0);
     setTabCount('#tabCountBili', 0);
+  }
+
+  function showGuestPlaza() {
+    clearUserState();
+    closeModal();
+    showApp();
+    applyTab('toys', { updateHash: true });
+    refreshPublic();
+  }
+
+  function resetToLoggedOut() {
+    clearUserState();
+    closeModal();
     if (window.location.hash) window.history.replaceState(null, '', window.location.pathname);
     showAuth();
   }
@@ -468,7 +521,7 @@
   // ----------------------------------------------------------------- tabs
   function tabFromHash() {
     const match = /^#\/([a-z]+)/.exec(window.location.hash || '');
-    return match && TABS.includes(match[1]) ? match[1] : 'overview';
+    return match && TABS.includes(match[1]) ? match[1] : 'toys';
   }
 
   function setTabCount(selector, count) {
@@ -480,7 +533,11 @@
   }
 
   function applyTab(tab, options = {}) {
-    if (!TABS.includes(tab)) tab = 'overview';
+    if (!TABS.includes(tab)) tab = 'toys';
+    if (!state.user) {
+      const item = $(`.tabs__item[data-tab="${tab}"]`);
+      if (!item || item.hasAttribute('data-auth-required')) tab = 'toys';
+    }
     state.tab = tab;
     $$('.view').forEach((view) => {
       view.hidden = view.dataset.view !== tab;
@@ -498,6 +555,14 @@
   }
 
   function refreshTab(tab) {
+    if (tab === 'toys') {
+      loadToys({ reset: true });
+      return;
+    }
+    if (tab === 'support') {
+      refreshPublic();
+      return;
+    }
     if (!state.user) return;
     if (tab === 'overview') {
       refreshMe({ silent: true });
@@ -510,13 +575,10 @@
       loadCloud();
     } else if (tab === 'account') {
       refreshMe();
-    } else if (tab === 'support') {
-      refreshPublic();
     }
   }
 
   function onHashChange() {
-    if (!state.user) return;
     applyTab(tabFromHash(), { updateHash: true });
   }
 
@@ -598,6 +660,199 @@
     } catch (err) {
       if (!handleAuthFailure(err)) toast(err.message, 'error');
     }
+  }
+
+  // ------------------------------------------------------------------- toys
+  function toyCardHtml(toy) {
+    const toyId = String(toy && toy.id != null ? toy.id : '');
+    const title = toy && toy.title ? toy.title : (toyId || '未命名 Toy');
+    const url = safeUrl(toy && toy.url);
+    const poster = safeUrl((toy && (toy.poster_url || toy.poster)) || '');
+    const category = toy && toy.category ? String(toy.category) : '';
+    const categoryLabel = TOY_CATEGORY_LABELS[category] || category || 'Toy';
+    const author = toy && toy.author ? String(toy.author) : '';
+    const plays = Number(toy && toy.play_count) || 0;
+    const initial = esc(initialOf(title));
+    const posterInner = `<span class="fav-card__initial" aria-hidden="true">${initial}</span>${
+      poster
+        ? `<img src="${esc(poster)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" data-fallback="hide">`
+        : ''
+    }`;
+    const posterBlock = url
+      ? `<a class="fav-card__poster" href="${esc(url)}" target="_blank" rel="noopener noreferrer" aria-label="启动 ${esc(title)}">${posterInner}</a>`
+      : `<div class="fav-card__poster">${posterInner}</div>`;
+    const openButton = url
+      ? `<a class="btn btn--primary btn--sm" href="${esc(url)}" target="_blank" rel="noopener noreferrer">${icon('external')}<span>启动</span></a>`
+      : `<span class="btn btn--ghost btn--sm" aria-disabled="true">链接无效</span>`;
+    return `<article class="fav-card panel">
+      ${posterBlock}
+      <div class="fav-card__body">
+        <div class="fav-card__tags">
+          <span class="tag">${esc(categoryLabel)}</span>
+          ${author ? `<span class="fav-card__author">${esc(author)}</span>` : ''}
+        </div>
+        <h3 class="fav-card__title">${esc(title)}</h3>
+        <p class="fav-card__id" title="${esc(toyId)}">${esc(toyId)}${plays ? ' · 游玩 ' + esc(formatPlays(plays)) : ''}</p>
+        <div class="fav-card__foot">${openButton}</div>
+      </div>
+    </article>`;
+  }
+
+  function renderToyFilters() {
+    const toys = state.toys;
+    $$('#toyFilters [data-toy-mode]').forEach((button) => {
+      const mode = button.dataset.toyMode;
+      let active = false;
+      if (mode === 'category') active = toys.mode === 'category' && button.dataset.category === toys.category;
+      else active = toys.mode === mode;
+      button.classList.toggle('is-active', active);
+      button.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
+    const clear = $('#toysClear');
+    const input = $('#toysKeyword');
+    if (clear && input) clear.hidden = !input.value;
+  }
+
+  function renderToys() {
+    const toys = state.toys;
+    const grid = $('#toysGrid');
+    const empty = $('#toysEmpty');
+    const total = $('#toyTotal');
+    if (grid) grid.innerHTML = toys.items.map(toyCardHtml).join('');
+    if (total) {
+      if (toys.mode === 'recommend') {
+        total.textContent = '';
+        total.hidden = true;
+      } else {
+        total.hidden = false;
+        total.textContent = formatCount(toys.total);
+      }
+    }
+    const showEmpty = toys.items.length === 0 && !toys.loading;
+    if (empty) empty.hidden = !showEmpty;
+    if (showEmpty) {
+      const title = $('#toysEmptyTitle');
+      const text = $('#toysEmptyText');
+      if (toys.error) {
+        title.textContent = '加载失败';
+        text.textContent = toys.error;
+      } else if (toys.mode === 'search') {
+        title.textContent = '没有找到匹配的 Toy';
+        text.textContent = '换个关键词，或点「全部」看看全部 Toy。';
+      } else {
+        title.textContent = '暂时没有可显示的 Toy';
+        text.textContent = '刷新一下，或换个分类再试。';
+      }
+    }
+    const info = $('#toysInfo');
+    if (info) {
+      if (toys.loading) info.textContent = '正在加载 Toy 广场…';
+      else if (toys.error) info.textContent = '加载失败：' + toys.error;
+      else if (toys.mode === 'category') info.textContent = (TOY_CATEGORY_LABELS[toys.category] || '全部') + ' · 共 ' + toys.total + ' 个';
+      else if (toys.mode === 'search') info.textContent = '搜索 “' + toys.keyword + '” · 共 ' + toys.total + ' 个';
+      else if (toys.mode === 'recommend') info.textContent = '每日推荐 · 第 ' + toys.page + ' 页';
+      else info.textContent = '每周精选' + (toys.editionNo ? ' · 第 ' + toys.editionNo + ' 期' : '') + ' · 共 ' + toys.total + ' 个';
+    }
+    const more = $('#toysMore');
+    if (more) {
+      more.hidden = !toys.hasMore;
+      more.disabled = toys.loading;
+      more.textContent = toys.loading ? '加载中…' : '加载更多';
+    }
+    renderToyFilters();
+  }
+
+  function toyQuery(page) {
+    const params = new URLSearchParams();
+    const mode = state.toys.mode;
+    params.set('mode', mode);
+    if (mode === 'category') {
+      params.set('category', state.toys.category);
+      params.set('page', String(page));
+      params.set('page_size', String(TOY_PAGE_SIZE));
+    } else if (mode === 'search') {
+      params.set('keyword', state.toys.keyword);
+      params.set('page', String(page));
+      params.set('page_size', String(TOY_PAGE_SIZE));
+    } else if (mode === 'recommend') {
+      params.set('page', String(page));
+    }
+    return '/api/toys?' + params.toString();
+  }
+
+  async function loadToys(options = {}) {
+    const reset = options.reset === true;
+    const requestedPage = reset ? 1 : (Number(options.page) || state.toys.page + 1);
+    const seq = ++toysSeq;
+    if (reset) {
+      state.toys.page = 1;
+      state.toys.items = [];
+      state.toys.total = 0;
+      state.toys.hasMore = false;
+      state.toys.editionNo = null;
+      state.toys.error = '';
+    }
+    state.toys.loading = true;
+    renderToys();
+    try {
+      const data = await api(toyQuery(requestedPage));
+      if (seq !== toysSeq) return;
+      const items = Array.isArray(data.items) ? data.items : [];
+      if (reset) state.toys.items = [];
+      const seen = new Set(state.toys.items.map((toy) => String(toy.id)));
+      items.forEach((toy) => {
+        if (!toy || toy.id === undefined || toy.id === null) return;
+        const id = String(toy.id);
+        if (seen.has(id)) return;
+        seen.add(id);
+        state.toys.items.push(toy);
+      });
+      state.toys.page = Number(data.page) || requestedPage;
+      state.toys.total = Number(data.total) || 0;
+      state.toys.hasMore = data.has_more === true;
+      state.toys.editionNo = data.edition_no != null ? data.edition_no : null;
+      state.toys.loaded = true;
+      state.toys.error = '';
+    } catch (err) {
+      if (seq !== toysSeq) return;
+      state.toys.error = err.message || '加载失败';
+      if (reset) state.toys.items = [];
+      toast(state.toys.error, 'error');
+    } finally {
+      if (seq === toysSeq) {
+        state.toys.loading = false;
+        renderToys();
+      }
+    }
+  }
+
+  function setToyFilter(mode, category) {
+    state.toys.mode = mode;
+    state.toys.category = category || 'ALL';
+    state.toys.keyword = '';
+    const input = $('#toysKeyword');
+    if (input) input.value = '';
+    loadToys({ reset: true });
+  }
+
+  function handleToysSearch(event) {
+    event.preventDefault();
+    const input = $('#toysKeyword');
+    const keyword = input ? input.value.trim() : '';
+    if (!keyword) {
+      setToyFilter('category', 'ALL');
+      return;
+    }
+    state.toys.mode = 'search';
+    state.toys.category = 'ALL';
+    state.toys.keyword = keyword;
+    loadToys({ reset: true });
+  }
+
+  function clearToysSearch() {
+    const input = $('#toysKeyword');
+    if (input) input.value = '';
+    setToyFilter('category', 'ALL');
   }
 
   // ----------------------------------------------------------------- cloud
@@ -938,7 +1193,7 @@
       applyMe(me);
       $('#authForm').reset();
       showApp();
-      applyTab('overview', { updateHash: true });
+      applyTab('toys', { updateHash: true });
       toast(mode === 'register' ? '注册成功，已自动登录' : '登录成功', 'success');
     } catch (err) {
       showAuthError(err.message);
@@ -1010,16 +1265,41 @@
         doLogout();
         return;
       }
+      if ($('#appView').hidden === false) {
+        showAuth();
+        return;
+      }
       const email = $('#authEmail');
       if (email) {
         email.focus();
         email.scrollIntoView({ block: 'center', behavior: 'smooth' });
       }
     });
+    $('#guestPlazaBtn').addEventListener('click', showGuestPlaza);
     $('#accountLogoutBtn').addEventListener('click', doLogout);
     $('#overviewRefresh').addEventListener('click', refreshOverview);
     $('#favRefresh').addEventListener('click', () => loadFavorites());
     $('#cloudRefresh').addEventListener('click', () => loadCloud());
+    $('#toysRefresh').addEventListener('click', () => loadToys({ reset: true }));
+    $('#toysRetry').addEventListener('click', () => loadToys({ reset: true }));
+    $('#toysMore').addEventListener('click', () => {
+      if (state.toys.loading || !state.toys.hasMore) return;
+      loadToys({ page: state.toys.page + 1 });
+    });
+    $('#toysSearchForm').addEventListener('submit', handleToysSearch);
+    $('#toysKeyword').addEventListener('input', () => {
+      const clear = $('#toysClear');
+      if (clear) clear.hidden = !$('#toysKeyword').value;
+    });
+    $('#toysClear').addEventListener('click', clearToysSearch);
+    $('#toyFilters').addEventListener('click', (event) => {
+      if (!(event.target instanceof Element)) return;
+      const button = event.target.closest('[data-toy-mode]');
+      if (!button) return;
+      const mode = button.dataset.toyMode;
+      if (mode === 'category') setToyFilter('category', button.dataset.category || 'ALL');
+      else setToyFilter(mode, 'ALL');
+    });
     $('#modalCloseBtn').addEventListener('click', closeModal);
     $('#modalBackdrop').addEventListener('click', closeModal);
     $('#modalCopyBtn').addEventListener('click', handleCopyModal);
@@ -1047,8 +1327,7 @@
       refreshPublic();
     } catch (err) {
       if (err.status !== 401) toast(err.message, 'error');
-      showAuth();
-      refreshPublic();
+      showGuestPlaza();
     }
   }
 

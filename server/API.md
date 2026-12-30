@@ -71,9 +71,56 @@
 | GET | `/api/health` | `{"ok":true,"name":"BiliToy Hub","version":"2.0.0","time":"2026-12-29T14:49:10Z"}` |
 | GET | `/api/stats` | `{"ok":true,"users":3,"favorites":4,"cloud_saves":3,"bili_links":2}`；`users` = Toy Hub 见过的站点账户数（缓存）+ `owner_key` 以 `b:` 开头的 B 站链接数 |
 | GET | `/api/support` | `{"ok":true,"webpage":"https://skylin.xin/","project_url":"","bilibili":"https://space.bilibili.com/3493273855330891/","message":"关注、点赞、投币、收藏都只是支持，不是使用条件。"}` |
+| GET | `/api/toys` | 公开 Toy 广场代理（实时读取 B 站）；见下文 |
 
 - `support.json` 每次请求时读取（路径可用 `TOY_HUB_SUPPORT` 覆盖）；缺失 / 损坏 / 缺字段按字段回退默认值。`project_url` 默认为空字符串（占位字段，由部署方在 `support.json` 中填写真实仓库地址）。
 - 服务端不检查任何关注 / 点赞 / 投币 / 充电状态；支持信息仅用于展示。
+
+### `GET /api/toys`（公开，实时 Toy 广场代理）
+
+浏览器不能直接跨域调用 `api.bilibili.com`，所以由 Toy Hub 服务端转发；**不会转发用户的 Cookie / 令牌**，也不读写任何用户数据。
+
+| 参数 | 默认 | 说明 |
+| --- | --- | --- |
+| `mode` | `category` | `category` / `search` / `recommend` / `weekly` |
+| `category` | `ALL` | `ALL` / `GAME` / `INTERACTIVE_PLAY` / `TOOL` / `TEST` / `GUIDE` / `COLLECTION` / `OTHER`（仅 `category`） |
+| `keyword` | — | 搜索关键词（仅 `search`，必填，≤ 80 字符） |
+| `page` | `1` | 页码，1–1000 |
+| `page_size` | `24` | 每页数量，1–48 |
+
+成功响应示例：
+
+```json
+{
+  "ok": true,
+  "mode": "category",
+  "category": "ALL",
+  "keyword": "",
+  "page": 1,
+  "page_size": 24,
+  "total": 18297,
+  "has_more": true,
+  "items": [
+    {
+      "id": 44557568041984,
+      "title": "宇宙无敌超级霹雳咒术回战",
+      "url": "https://www.bilibili.com/toy/3avpeuj9fIhdehr3/index.html",
+      "poster_url": "https://i0.hdslb.com/bfs/static/toy/app/3avpeuj9fIhdehr3/poster_47237.jpg",
+      "category": "GAME",
+      "author": "超绝可爱无邪酱",
+      "author_mid": 282585016,
+      "author_face": "https://i1.hdslb.com/bfs/face/3c811ff4ff9bb0156efb827c8e9e917045c104b0.jpg",
+      "play_count": 13666442,
+      "version": 185
+    }
+  ],
+  "fetched_at": "2026-12-30T05:11:10Z"
+}
+```
+
+- `recommend`（每日推荐）的 `total` 为 `0`（上游没有总数），`has_more` 表示还可以继续翻页；`weekly`（每周精选）额外返回 `edition_no`。
+- 上游基址默认 `https://api.bilibili.com`，可用 `TOY_HUB_BILI_BASE` 覆盖（测试 / 镜像）；上游不可达、HTTP 错误或 `code != 0` → `502 {"ok":false,"error":"…"}`；参数错误 → `400`。
+- 数据每次请求实时读取；网页未登录进入即可浏览 Toy 广场，登录仅用于收藏、云存档和账户。
 
 ---
 
