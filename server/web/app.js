@@ -35,6 +35,7 @@
     ssoToken: null,
     user: null,
     biliLinks: [],
+    authKind: null,
     favorites: [],
     favoritesCount: 0,
     cloud: [],
@@ -127,10 +128,33 @@
     return safe;
   }
 
-  /** Open a Toy through BiliToyLauncher's bilitoy:// protocol handler. */
-  function launcherUrl(value) {
-    const safe = safeUrl(value);
-    return safe ? 'bilitoy://open?url=' + encodeURIComponent(safe) : '';
+  /** The web runner path returned by /api/toys (relative to the site root). */
+  function toyPlayHref(toy) {
+    const raw = toy && typeof toy.play_path === 'string' ? toy.play_path.trim() : '';
+    return /^play\/[A-Za-z0-9_.%-]+\/[0-9]+-v[0-9]+\/$/.test(raw) ? raw : '';
+  }
+
+  /** Build a web-runner path for a favorite that has a saved version. */
+  function favoritePlayHref(url, version, toyId) {
+    const safe = safeUrl(url);
+    const number = Number(version) || 0;
+    if (!safe || !toyId || number <= 0) return '';
+    let path = '';
+    try {
+      path = new URL(safe).pathname;
+    } catch (err) {
+      return '';
+    }
+    const match = path.match(/\/toy\/([^/]+)\//);
+    if (!match) return '';
+    let slug = '';
+    try {
+      slug = decodeURIComponent(match[1]);
+    } catch (err) {
+      return '';
+    }
+    if (!/^[A-Za-z0-9_.-]{1,80}$/.test(slug)) return '';
+    return `play/${encodeURIComponent(slug)}/${encodeURIComponent(toyId)}-v${number}/`;
   }
 
   /** API paths are relative to the current page directory (prefix-safe under e.g.
@@ -419,6 +443,7 @@
   function clearUserState() {
     state.ssoToken = null;
     state.user = null;
+    state.authKind = null;
     state.biliLinks = [];
     state.favorites = [];
     state.cloud = [];
@@ -454,6 +479,7 @@
   // ------------------------------------------------------------------- boot
   function applyMe(me) {
     state.user = me.user || null;
+    state.authKind = me.auth_kind || null;
     state.biliLinks = Array.isArray(me.bili_links) ? me.bili_links : [];
     state.favoritesCount = Number(me.favorites_count) || 0;
     state.cloudCount = Number(me.cloud_count) || 0;
@@ -593,6 +619,7 @@
     const toyId = String(item.toy_id == null ? '' : item.toy_id);
     const title = item.title || toyId || '未命名玩具';
     const url = safeUrl(item.url);
+    const play = favoritePlayHref(item.url, item.version, toyId);
     const poster = safeUrl(item.poster);
     const initial = esc(initialOf(title));
     const posterInner = `<span class="fav-card__initial" aria-hidden="true">${initial}</span>${
@@ -600,11 +627,15 @@
         ? `<img src="${esc(poster)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" data-fallback="hide">`
         : ''
     }`;
-    const posterBlock = url
+    const posterBlock = play
+      ? `<a class="fav-card__poster" href="${esc(play)}" aria-label="进入游戏 ${esc(title)}">${posterInner}</a>`
+      : url
       ? `<a class="fav-card__poster" href="${esc(url)}" target="_blank" rel="noopener noreferrer" aria-label="打开 ${esc(title)}">${posterInner}</a>`
       : `<div class="fav-card__poster">${posterInner}</div>`;
-    const openButton = url
-      ? `<a class="btn btn--primary btn--sm" href="${esc(url)}" target="_blank" rel="noopener noreferrer">${icon('external')}<span>打开</span></a>`
+    const openButton = play
+      ? `<a class="btn btn--primary btn--sm" href="${esc(play)}">${icon('play')}<span>进入游戏</span></a>`
+      : url
+      ? `<a class="btn btn--primary btn--sm" href="${esc(url)}" target="_blank" rel="noopener noreferrer">${icon('external')}<span>B 站打开</span></a>`
       : `<span class="btn btn--ghost btn--sm" aria-disabled="true">链接无效</span>`;
     return `<article class="fav-card panel">
       ${posterBlock}
@@ -673,7 +704,7 @@
     const toyId = String(toy && toy.id != null ? toy.id : '');
     const title = toy && toy.title ? toy.title : (toyId || '未命名 Toy');
     const url = safeUrl(toy && toy.url);
-    const launcher = launcherUrl(toy && toy.url);
+    const play = toyPlayHref(toy);
     const poster = safeUrl((toy && (toy.poster_url || toy.poster)) || '');
     const category = toy && toy.category ? String(toy.category) : '';
     const categoryLabel = TOY_CATEGORY_LABELS[category] || category || 'Toy';
@@ -685,15 +716,15 @@
         ? `<img src="${esc(poster)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" data-fallback="hide">`
         : ''
     }`;
-    const posterBlock = launcher
-      ? `<a class="fav-card__poster" href="${esc(launcher)}" aria-label="在启动器中启动 ${esc(title)}" title="在 BiliToyLauncher 中打开（支持判定改写生效）">${posterInner}</a>`
+    const posterBlock = play
+      ? `<a class="fav-card__poster" href="${esc(play)}" aria-label="进入游戏 ${esc(title)}" title="在网页启动器中进入游戏">${posterInner}</a>`
       : `<div class="fav-card__poster">${posterInner}</div>`;
     let actions = '';
-    if (launcher) {
-      actions += `<a class="btn btn--primary btn--sm" href="${esc(launcher)}" title="在 BiliToyLauncher 中打开（齿轮与支持判定改写生效）">${icon('play')}<span>启动器启动</span></a>`;
+    if (play) {
+      actions += `<a class="btn btn--primary btn--sm" href="${esc(play)}" title="在网页启动器中进入游戏（支持判定改写生效）">${icon('play')}<span>进入游戏</span></a>`;
     }
     if (url) {
-      actions += `<a class="btn btn--ghost btn--sm" href="${esc(url)}" target="_blank" rel="noopener noreferrer" title="在浏览器中打开 B 站 Toy 页面（不带启动器改写）">${icon('external')}<span>B 站打开</span></a>`;
+      actions += `<a class="btn btn--ghost btn--sm" href="${esc(url)}" target="_blank" rel="noopener noreferrer" title="在 B 站官方页面打开（不带网页启动器改写）">${icon('external')}<span>B 站打开</span></a>`;
     }
     if (!actions) {
       actions = `<span class="btn btn--ghost btn--sm" aria-disabled="true">链接无效</span>`;
@@ -1033,6 +1064,7 @@
     const face = safeUrl(link.face);
     const uname = link.uname || 'B 站用户';
     const mid = String(link.mid == null ? '' : link.mid);
+    const canUnlink = state.authKind !== 'bili';
     return `<li class="bili-item">
       <span class="bili-item__avatar" aria-hidden="true"><span>${esc(initialOf(uname))}</span>${
         face
@@ -1043,7 +1075,9 @@
         <p class="bili-item__name">${esc(uname)}<span class="lvl">LV${esc(link.level == null ? 0 : link.level)}</span></p>
         <p class="bili-item__meta">MID ${esc(mid)} · 绑定于 ${esc(formatDate(link.created_at))}</p>
       </div>
-      <button type="button" class="btn btn--ghost btn--sm" data-action="unlink-bili" data-id="${esc(mid)}">${icon('link')}<span>解除绑定</span></button>
+      ${canUnlink
+        ? `<button type="button" class="btn btn--ghost btn--sm" data-action="unlink-bili" data-id="${esc(mid)}">${icon('link')}<span>解除绑定</span></button>`
+        : '<span class="hint">当前为 B 站独立登录</span>'}
     </li>`;
   }
 
@@ -1051,11 +1085,15 @@
     const user = state.user;
     if (!user) return;
     const name = displayNameOf(user);
+    const biliOnly = state.authKind === 'bili';
+    $('#profileTitle').textContent = biliOnly ? 'BILIBILI ACCOUNT' : 'SITE ACCOUNT';
     $('#accountName').textContent = name;
     $('#accountEmail').textContent = user.email || (user.mid ? `B 站账号 · MID ${user.mid}` : '未绑定邮箱');
     $('#accountId').textContent = user.id != null ? `#${user.id}` : (user.mid ? `MID ${user.mid}` : '—');
-    $('#accountUsername').textContent = user.username || '—';
+    $('#accountUsername').textContent = biliOnly ? (user.uname || '—') : (user.username || '—');
     $('#accountAvatar').textContent = initialOf(name);
+    const bindWrap = $('#accountBindSiteWrap');
+    if (bindWrap) bindWrap.hidden = !(biliOnly && state.biliLinks.length);
 
     $('#biliCount').textContent = formatCount(state.biliLinks.length);
     const list = $('#biliList');
@@ -1075,7 +1113,7 @@
   async function unlinkBili(mid) {
     const link = state.biliLinks.find((b) => String(b.mid) === String(mid));
     const label = link ? (link.uname || link.mid) : mid;
-    if (!window.confirm(`确定解除与 B 站账号「${label}」的绑定？该账号的启动器令牌会立即失效。`)) return;
+    if (!window.confirm(`确定解除与 B 站账号「${label}」的绑定？该账号的 B 站令牌会立即失效。`)) return;
     try {
       await api(`/api/bili/link/${encodeURIComponent(mid)}`, { method: 'DELETE' });
       state.biliLinks = state.biliLinks.filter((b) => String(b.mid) !== String(mid));
@@ -1177,6 +1215,9 @@
       showAuthError('密码至少需要 6 位');
       return;
     }
+    const pendingBind = state.authKind === 'bili' && state.biliLinks.length
+      ? { ...state.biliLinks[0] }
+      : null;
     clearAuthError();
     setAuthBusy(true);
     try {
@@ -1192,6 +1233,32 @@
         ? await siteAuth('/api/auth/register', 'POST', body)
         : await siteAuth('/api/auth/login', 'POST', body);
       state.ssoToken = typeof site.token === 'string' && site.token ? site.token : null;
+      if (pendingBind) {
+        try {
+          await api('/api/bili/link', {
+            method: 'POST',
+            body: {
+              mid: String(pendingBind.mid),
+              uname: pendingBind.uname || 'B 站用户',
+              face: pendingBind.face || '',
+              level: Number(pendingBind.level) || 0,
+            },
+          });
+        } catch (err) {
+          if (err.status === 409) {
+            // Do not leave a Bilibili cookie that belongs to a different site
+            // account; keep the just-authenticated site session instead.
+            try {
+              await api('/api/bili/web/logout', { method: 'POST' });
+            } catch (ignored) {
+              /* the site login still succeeded */
+            }
+            toast('站点账号已登录，但该 B 站账号已绑定其他站点账号，未合并', 'error');
+          } else {
+            toast('站点账号已登录，但 B 站账号合并失败：' + err.message, 'error');
+          }
+        }
+      }
       let me;
       try {
         me = await api('/api/auth/me');
@@ -1217,14 +1284,22 @@
   }
 
   async function doLogout() {
+    let failed = false;
     try {
       // Site-root logout (chat-app) clears the shared skylin_sso cookie.
       await siteAuth('/api/auth/logout', 'POST');
     } catch (err) {
       if (err.status !== 401) {
-        toast(err.message, 'error');
-        return;
+        failed = true;
       }
+    }
+    try {
+      await api('/api/bili/web/logout', { method: 'POST' });
+    } catch (err) {
+      failed = true;
+    }
+    if (failed) {
+      toast('部分登录态未能清除，请刷新页面后再试', 'error');
     }
     resetToLoggedOut();
     toast('已退出登录', 'success');
@@ -1291,6 +1366,13 @@
     });
     $('#guestPlazaBtn').addEventListener('click', showGuestPlaza);
     $('#accountLogoutBtn').addEventListener('click', doLogout);
+    const accountSiteLoginBtn = $('#accountSiteLoginBtn');
+    if (accountSiteLoginBtn) {
+      accountSiteLoginBtn.addEventListener('click', () => {
+        setAuthMode('login');
+        showAuth();
+      });
+    }
     $('#overviewRefresh').addEventListener('click', refreshOverview);
     $('#favRefresh').addEventListener('click', () => loadFavorites());
     $('#cloudRefresh').addEventListener('click', () => loadCloud());

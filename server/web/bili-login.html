@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="description" content="在 Toy Hub 网页端登录或绑定 B 站账号，之后无需扫码即可保留登录状态。">
+  <title>B 站登录 / 绑定 · Toy Hub</title>
+  <style>
+    :root {
+      --paper: #f3eed9;
+      --paper-2: #ece5cc;
+      --ink: #141210;
+      --soft: rgba(20, 18, 16, .64);
+      --line: rgba(20, 18, 16, .16);
+      --red: #b3261e;
+    }
+    * { box-sizing: border-box; }
+    html, body { min-height: 100%; }
+    body {
+      margin: 0;
+      color: var(--ink);
+      background:
+        radial-gradient(circle at 15% 0%, rgba(255,255,255,.7), transparent 34rem),
+        linear-gradient(135deg, var(--paper), var(--paper-2));
+      font: 15px/1.65 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+    }
+    a { color: inherit; }
+    .top {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      max-width: 980px; margin: 0 auto; padding: 22px 22px 0;
+      font-family: Georgia, "Songti SC", serif;
+    }
+    .top__brand { font-size: 13px; letter-spacing: .14em; text-transform: uppercase; text-decoration: none; }
+    .top__back { font-size: 13px; text-decoration: none; border-bottom: 1px solid currentColor; }
+    main { max-width: 980px; margin: 0 auto; padding: 46px 22px 64px; }
+    .card {
+      max-width: 650px; margin: 0 auto; padding: 34px;
+      background: rgba(255,253,244,.78); border: 1px solid var(--line);
+      border-radius: 18px; box-shadow: 0 24px 70px rgba(20,18,16,.12);
+      backdrop-filter: blur(12px);
+    }
+    .eyebrow { margin: 0 0 8px; font-size: 11px; letter-spacing: .18em; text-transform: uppercase; color: var(--soft); }
+    h1 { margin: 0 0 12px; font-family: Georgia, "Songti SC", serif; font-size: clamp(30px, 6vw, 44px); line-height: 1.15; font-weight: 600; }
+    .lead { margin: 0 0 16px; font-size: 15px; color: var(--soft); }
+    .account {
+      display: flex; gap: 12px; align-items: center; justify-content: space-between;
+      margin: 0 0 18px; padding: 12px 14px; border: 1px solid var(--line);
+      border-radius: 12px; background: rgba(255,255,255,.48);
+    }
+    .account[hidden] { display: none; }
+    .account__who { min-width: 0; }
+    .account__who b { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .account__who small { display: block; color: var(--soft); font-size: 12px; }
+    .button {
+      display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+      border: 1px solid var(--ink); border-radius: 999px; padding: 10px 18px;
+      background: var(--ink); color: #f8f3df; font: 600 14px/1.2 inherit;
+      cursor: pointer; text-decoration: none; white-space: nowrap;
+    }
+    .button--ghost { background: transparent; color: var(--ink); border-color: var(--line); }
+    .button:disabled { opacity: .55; cursor: default; }
+    .button--small { padding: 7px 12px; font-size: 12px; }
+    .trust {
+      margin: 0 0 20px; padding: 11px 13px; border-left: 3px solid var(--red);
+      background: rgba(179,38,30,.06); color: var(--soft); font-size: 12px;
+    }
+    label.field { display: block; margin: 0 0 12px; font-size: 12px; color: var(--soft); }
+    label.field input {
+      display: block; width: 100%; margin-top: 6px; padding: 12px 13px;
+      border: 1px solid var(--line); border-radius: 10px; background: #fffdf4;
+      color: var(--ink); font: 15px/1.35 inherit; outline: none;
+    }
+    label.field select {
+      display: block; width: 100%; margin-top: 6px; padding: 12px 10px;
+      border: 1px solid var(--line); border-radius: 10px; background: #fffdf4;
+      color: var(--ink); font: 14px/1.35 inherit; outline: none;
+    }
+    label.field input:focus { border-color: var(--ink); box-shadow: 0 0 0 3px rgba(20,18,16,.08); }
+    .seg {
+      display: flex; gap: 4px; margin: 0 0 16px; padding: 4px;
+      border: 1px solid var(--line); border-radius: 999px; background: rgba(255,255,255,.35);
+    }
+    .seg__btn {
+      flex: 1; border: 0; border-radius: 999px; padding: 9px 8px;
+      background: transparent; color: var(--soft); font: 600 13px/1.2 inherit;
+      cursor: pointer; white-space: nowrap;
+    }
+    .seg__btn.is-active { background: var(--ink); color: #f8f3df; }
+    .captcha-label { margin: 0 0 2px; font-size: 12px; color: var(--soft); }
+    .captcha { min-height: 46px; margin: 6px 0 8px; }
+    .status { min-height: 22px; margin: 2px 0 12px; font-size: 13px; color: var(--soft); }
+    .status.error { color: var(--red); }
+    .status.success { color: #21784c; }
+    .actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+    .note { margin: 18px 0 0; color: var(--soft); font-size: 12px; }
+    .divider { height: 1px; background: var(--line); margin: 22px 0; }
+    .login-form[hidden] { display: none; }
+    .form-panel[hidden] { display: none; }
+    .phone-row { display: grid; grid-template-columns: minmax(130px, .8fr) minmax(0, 1.4fr); gap: 10px; }
+    .sms-send-row { margin: 0 0 14px; }
+    .hint-inline { color: var(--soft); font-size: 12px; }
+    .qr-wrap {
+      display: flex; align-items: center; justify-content: center;
+      margin: 8px auto 12px; padding: 14px; min-height: 246px;
+      border: 1px solid var(--line); border-radius: 14px; background: #fffdf4;
+    }
+    .qr-wrap canvas { display: block; max-width: 100%; height: auto; }
+    .qr-status { min-height: 22px; margin: 0 0 12px; text-align: center; color: var(--soft); font-size: 13px; }
+    @media (max-width: 560px) {
+      .top { padding: 16px 16px 0; }
+      main { padding: 28px 14px 44px; }
+      .card { padding: 22px 18px; border-radius: 14px; }
+      .account { align-items: flex-start; flex-direction: column; }
+      .phone-row { grid-template-columns: 1fr; gap: 0; }
+      .seg__btn { padding: 8px 4px; font-size: 12px; }
+    }
+  </style>
+</head>
+<body>
+  <header class="top">
+    <a class="top__brand" href="./">sky林 · TOY HUB</a>
+    <a class="top__back" href="./">← 返回 Toy 广场</a>
+  </header>
+  <main>
+    <section class="card">
+      <p class="eyebrow">BILIBILI IDENTITY · WEB</p>
+      <h1>B 站登录 / 绑定</h1>
+      <p class="lead">默认使用短信验证码登录，也可以切换密码登录或二维码登录。登录一次后，进入 Toy 时作品可读取真实的 B 站昵称、头像与等级，当前浏览器会保留登录状态。不登录也可以游客进入游戏，支持判定改写照常生效。</p>
+
+      <div class="account" id="accountBox" hidden>
+        <div class="account__who">
+          <b id="accountName">—</b>
+          <small id="accountMeta">—</small>
+        </div>
+        <button class="button button--ghost button--small" id="logoutBtn" type="button">退出 B 站登录</button>
+      </div>
+
+      <div class="trust">验证码 / 密码只用于这一次向 B 站换取登录态；本服务不保存 B 站密码、短信验证码或 SESSDATA Cookie。登录状态由 Toy Hub 自己的 HttpOnly 会话保留 180 天。</div>
+
+      <div class="login-form" id="loginFormWrap">
+        <div class="seg" role="tablist" aria-label="B 站登录方式">
+          <button class="seg__btn is-active" type="button" role="tab" aria-selected="true" data-method="sms">验证码登录</button>
+          <button class="seg__btn" type="button" role="tab" aria-selected="false" data-method="password">密码登录</button>
+          <button class="seg__btn" type="button" role="tab" aria-selected="false" data-method="qr">二维码登录</button>
+        </div>
+
+        <div id="captchaWrap">
+          <p class="captcha-label" id="captchaLabel">极验验证（发送短信前）</p>
+          <div class="captcha" id="captchaBox"></div>
+        </div>
+
+        <div class="status" id="status" role="status" aria-live="polite"></div>
+
+        <form class="form-panel" id="smsForm" novalidate>
+          <div class="phone-row">
+            <label class="field">国家 / 地区
+              <select id="smsCid" name="cid">
+                <option value="1" selected>中国大陆 +86</option>
+                <option value="5">中国香港 +852</option>
+                <option value="2">中国澳门 +853</option>
+                <option value="3">中国台湾 +886</option>
+                <option value="10">日本 +81</option>
+                <option value="12">韩国 +82</option>
+                <option value="11">新加坡 +65</option>
+                <option value="14">英国 +44</option>
+                <option value="4">美国 +1</option>
+                <option value="9">加拿大 +1</option>
+              </select>
+            </label>
+            <label class="field">B 站绑定手机号
+              <input id="smsTel" type="tel" name="tel" inputmode="numeric" autocomplete="tel" maxlength="24" placeholder="请输入手机号">
+            </label>
+          </div>
+          <div class="actions sms-send-row">
+            <button class="button button--ghost" id="sendSmsBtn" type="button">获取验证码</button>
+            <span class="hint-inline" id="smsHint">请先完成上方极验验证</span>
+          </div>
+          <label class="field">短信验证码
+            <input id="smsCode" type="text" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="8" placeholder="请输入 6 位短信验证码">
+          </label>
+          <div class="actions">
+            <button class="button" id="smsLoginBtn" type="submit">登录 B 站</button>
+            <a class="button button--ghost" href="./">先以游客进入 Toy 广场</a>
+          </div>
+        </form>
+
+        <form class="form-panel" id="passwordForm" hidden novalidate>
+          <label class="field">B 站账号（手机号 / 邮箱）
+            <input id="username" type="text" name="username" autocomplete="username" maxlength="255" autocapitalize="off" spellcheck="false" placeholder="请输入 B 站账号">
+          </label>
+          <label class="field">B 站密码
+            <input id="password" type="password" name="password" autocomplete="current-password" maxlength="255" placeholder="请输入 B 站密码">
+          </label>
+          <div class="actions">
+            <button class="button" id="submitBtn" type="submit">登录 B 站</button>
+            <a class="button button--ghost" href="./">先以游客进入 Toy 广场</a>
+          </div>
+        </form>
+
+        <div class="form-panel" id="qrPanel" hidden>
+          <div class="qr-wrap"><canvas id="qrCanvas" width="220" height="220" aria-label="B 站登录二维码"></canvas></div>
+          <p class="qr-status" id="qrStatus" role="status" aria-live="polite">正在生成二维码…</p>
+          <div class="actions">
+            <button class="button button--ghost" id="qrRefreshBtn" type="button">刷新二维码</button>
+            <a class="button button--ghost" href="./">先以游客进入 Toy 广场</a>
+          </div>
+          <p class="note">用已经登录 B 站的手机 B 站客户端扫码，并在手机上确认。二维码约 180 秒内有效；登录成功后会自动返回。</p>
+        </div>
+      </div>
+
+      <div class="divider"></div>
+      <p class="note">如果先登录了站点账号，再在这里登录 B 站账号，会自动合并收藏与云存档；也可以不登录站点账号，让 B 站账号独立存在。B 站本身的风控、手机验证和账号状态由 B 站决定；如果 B 站要求额外验证，本页会提示暂时无法继续。</p>
+    </section>
+  </main>
+  <script src="qrcode.min.js"></script>
+  <script src="bili-login.js"></script>
+</body>
+</html>

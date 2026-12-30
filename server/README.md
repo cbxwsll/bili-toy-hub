@@ -1,10 +1,11 @@
 # BiliToy Hub 服务端
 
-Bilibili Toy 启动器的自托管配套服务：公开 Toy 广场、站点统一账户登录、收藏、云存档、B 站账号独立登录与绑定合并，以及可选的支持作者页面。
+Bilibili Toy 网页启动器与自托管配套服务：公开 Toy 广场、网页内运行 Toy、站点统一账户登录、可选 B 站登录（验证码 / 密码 / 二维码）、收藏、云存档、B 站账号独立登录与绑定合并，以及可选的支持作者页面。
 
 **没有任何使用门槛**：不需要邮箱验证码，不要求关注 / 点赞 / 投币 / 收藏 / 充电，也没有任何验证或任务解锁步骤。支持作者永远只是可选项。
 
-- 进入网页第一屏就是公开的 **Toy 广场**：实时读取 B 站 Toy 公开接口，按分类 / 搜索 / 推荐 / 每周分页浏览；「启动器启动」通过 `bilitoy://` 调起 BiliToyLauncher（保留齿轮与支持改写），「B 站打开」是浏览器备选；浏览不需要登录。
+- 进入网页第一屏就是公开的 **Toy 广场**：实时读取 B 站 Toy 公开接口，按分类 / 搜索 / 推荐 / 每周分页浏览；「进入游戏」由**网页启动器**承载（服务端代理 Toy 内页与资源、注入 `window.toy` 适配层、改写支持判定），「B 站打开」是备选；浏览与游客游玩不需要登录。
+- 网页端提供可选 B 站账号登录：默认短信验证码，也可切换密码或二维码；Toy Hub 只保存真实 B 站公开资料，密码 / 验证码 / B 站 SESSDATA 都不落库；登录状态由 HttpOnly 会话 Cookie 保留 180 天。
 - 仅使用 Python 3 标准库（`http.server`、`sqlite3`、`secrets`、`urllib` 等），**零 pip 依赖**。
 - 邮箱身份完全交给**站点统一账户中心（chat-app）**：Toy Hub 不保存密码，也没有自己的邮箱会话表。
 - 前后端同源；前端资源与 Toy Hub API 使用相对 URL（可挂在反向代理前缀下），站点登录 / 注册 / 登出故意使用站点根绝对路径 `/api/auth/*`。
@@ -38,13 +39,15 @@ python server.py
 | `TOY_HUB_SUPPORT` | `<server>/support.json` | 支持页配置文件路径（可选） |
 | `TOY_HUB_AUTH_BASE` | `http://127.0.0.1:8080` | 站点统一账户中心（chat-app）基址；Toy Hub 通过 `<该地址>/api/auth/me` 校验邮箱身份 |
 | `TOY_HUB_BILI_BASE` | `https://api.bilibili.com` | 可选：Toy 广场代理访问的 B 站公开接口基址；测试 / 镜像时覆盖 |
+| `TOY_HUB_PLAY_BASE` | `https://www.bilibilitoy.com` | 可选：Toy 内页 / 资源代理上游基址；测试 / 镜像时覆盖 |
+| `TOY_HUB_PASSPORT_BASE` | `https://passport.bilibili.com` | 可选：B 站网页登录（极验 / RSA 密码）上游基址；测试 / 镜像时覆盖 |
 
 ### 数据路径
 
 | 路径 | 内容 |
 | --- | --- |
 | `data/toyhub.db` | SQLite 数据库（另有 `-wal` / `-shm` 伴随文件） |
-| `web/` | 静态前端：`index.html`、`styles.css`、`app.js` |
+| `web/` | 静态前端：`index.html`、`styles.css`、`app.js`、`bili-login.html`、`bili-login.js`、`play-shim.js`；Toy 内页由 `/play/...` 代理 |
 | `support.json` | 可选的支持链接配置（由 `support.json.example` 复制，不纳入版本控制） |
 | `ecosystem.config.cjs` | pm2 进程配置（部署用） |
 | `Caddyfile.snippet` | Caddy 反向代理片段（部署用） |
@@ -208,15 +211,26 @@ Cookie: skylin_sso=<cookie value>       # 请求只带 skylin_sso Cookie 时
 - 只能解绑当前站点账户自己的关联；别人的 `mid` → `409`；不存在 → 幂等 `{ok:true}`。
 - 解绑立即吊销该 `mid` 的 `bili_token`（再用 → `401`）；站点账户及其余数据不受影响。
 - 解绑后再次 `POST /api/bili/login` 会创建一个新的独立 `b:<mid>` 身份（新令牌，不会继承已并入站点账户的数据）。
-- B 站令牌（仅通过 B 站登录的账号）不能调用解绑；要停用 B 站身份，用站点账户解绑或在启动器里丢弃令牌 + 在站点账户解绑。
+- 只有 B 站令牌（没有站点 Cookie / SSO 令牌）时不能调用解绑；已合并的浏览器会话同时携带站点 Cookie 时，可以按站点身份解绑。要停用独立的 B 站身份，可直接退出 B 站登录。
 
-### 3.6 网页登录 / 注册 / 登出
+### 3.6 站点账号登录 / 注册 / 登出（chat-app）
 
 - **注册**：`POST /api/auth/register`（站点根，chat-app）`{email, nickname, password}`。前端表单收集邮箱、密码、昵称（可选）；昵称为空时由邮箱 `@` 前部分截取最多 20 字符派生；密码至少 6 位。**页面没有邮箱验证码输入，也不发送验证码。**
 - **登录**：`POST /api/auth/login`（站点根，chat-app）`{email, password}`；顶栏与账户页显示 `user.nickname`。
 - **登出**：`POST /api/auth/logout`（站点根，chat-app），清除共享的 `skylin_sso` Cookie。
 - 登录 / 注册成功后，前端把返回的 SSO `token` 仅保留在内存中并优先作为 Bearer 发给 Toy Hub；刷新页面后回退到 `skylin_sso` Cookie 由 Toy Hub 校验。两者都不会写入 `localStorage`。
 - Toy Hub 自己的 `POST /api/auth/register|login|logout` 已移除（返回 `404`）；只有 `GET /api/auth/me` 保留在 Toy Hub。
+
+### 3.7 网页 B 站登录（`/api/bili/web/*`，可选；默认短信验证码）
+
+- `GET /api/bili/web/captcha`：服务端读取 `passport.bilibili.com/x/passport-login/captcha`，只返回 `gt/challenge/token`；前端加载极验组件。
+- 短信验证码（默认）：`POST /api/bili/web/sms/send` 发送短信（需要极验），返回 `captcha_key`；`POST /api/bili/web/sms/login` 提交 `{cid,tel,code,captcha_key}`。手机号、短信验证码都不落库。
+- 密码：`POST /api/bili/web/login` 提交 `{username, password, token, challenge, validate, seccode}`。服务端读取 B 站 RSA 公钥，把 `hash + password` 用 PKCS#1 v1.5 加密后向 B 站提交；密码不落库，B 站 `SESSDATA/bili_jct` 等 Cookie 也不落库。
+- 二维码：`GET /api/bili/web/qrcode` 生成二维码内容 / key；前端按 2 秒左右轮询 `GET /api/bili/web/qrcode/poll?qrcode_key=...`，状态为 `pending / scanned / expired / success`。只有 `success` 才建立 Toy Hub 会话。
+- 登录成功后调用 B 站 `nav` 取得真实公开资料（`mid/uname/face/level`），写入 `bili_links`，并由 Toy Hub 设置 `toyhub_bili` HttpOnly Cookie（180 天）；页面请求可通过该 Cookie 识别身份。
+- 若浏览器同时带有有效的站点账号 Cookie，会自动把该 B 站身份合并进站点账号；也可以先以 B 站身份独立使用，再到 Toy Hub 账户页登录站点账号并绑定。
+- B 站返回 `status=2`（手机号 / 安全验证）时返回 `403`；账号密码错误、验证码错误、短信发送过频等返回可读错误。Toy Hub 不绕过 B 站风控。
+- 网页启动器读取 `GET /api/auth/me` 的 `bili` 字段作为真实账号资料；`getIdentityToken` 不在网页端提供，也不会伪造。
 
 ---
 
@@ -234,6 +248,13 @@ Cookie: skylin_sso=<cookie value>       # 请求只带 skylin_sso Cookie 时
 | GET | `/api/stats` | `{ok, users, favorites, cloud_saves, bili_links}`；`users` = Toy Hub 见过的站点账户数（`email_users` 缓存）+ 独立 B 站身份数（`owner_key` 以 `b:` 开头的链接数） |
 | GET | `/api/support` | `{ok, webpage, project_url, bilibili, message}`，来自 `support.json` 或默认值 |
 | GET | `/api/toys` | 公开 Toy 广场代理；`mode/category/keyword/page/page_size`，返回归一化 `items/total/has_more`，无需认证 |
+| GET | `/api/bili/web/captcha` | 公开：获取 B 站极验参数 `gt/challenge/token` |
+| POST | `/api/bili/web/sms/send` | 公开：发送 B 站登录短信（极验）；返回 `captcha_key` |
+| POST | `/api/bili/web/sms/login` | 公开：短信验证码登录；成功后设置 HttpOnly 会话 Cookie |
+| POST | `/api/bili/web/login` | 公开：B 站密码 + 极验登录，成功后设置 HttpOnly 会话 Cookie；见 3.7 |
+| GET | `/api/bili/web/qrcode` | 公开：生成 B 站登录二维码内容与 key |
+| GET | `/api/bili/web/qrcode/poll?qrcode_key=...` | 公开：查询扫码状态；成功时设置 HttpOnly 会话 Cookie |
+| POST | `/api/bili/web/logout` | 清除 B 站网页会话 Cookie |
 | POST | `/api/bili/login` | 启动器断言 B 站身份并取得稳定 `bili_token`，见 3.3 |
 
 ### 身份
@@ -248,8 +269,8 @@ Cookie: skylin_sso=<cookie value>       # 请求只带 skylin_sso Cookie 时
 
 | 方法 | 路径 | 请求 / 响应 |
 | --- | --- | --- |
-| GET | `/api/favorites` | `{ok, items:[{toy_id,title,url,poster,category,author,created_at}]}`，最新在前 |
-| PUT | `/api/favorites/<toy_id>` | `{title, url, poster?, category?, author?}` → `{ok, item:{...}}`（upsert；更新保留 `created_at`） |
+| GET | `/api/favorites` | `{ok, items:[{toy_id,title,url,poster,category,author,version,created_at}]}`，最新在前 |
+| PUT | `/api/favorites/<toy_id>` | `{title, url, poster?, category?, author?, version?}` → `{ok, item:{...}}`（upsert；更新保留 `created_at`） |
 | DELETE | `/api/favorites/<toy_id>` | `{ok:true}`（幂等） |
 
 `title`、`url` 必填非空；其余可选，缺省为空字符串。数据按当前身份的 `owner_key` 隔离。`toy_id` 1–128 字符，不要包含 `/`、`\` 或控制字符；在 URL 中做 percent-encoding。
@@ -288,12 +309,15 @@ Cookie: skylin_sso=<cookie value>       # 请求只带 skylin_sso Cookie 时
 - `#/overview`：统计卡片（收藏 / 云存档 / 已绑定 B 站账号）、快捷入口、公开节点统计、支持作者摘要。
 - `#/favorites`：收藏卡片（标题、作者、分类、打开链接、移除），空状态。
 - `#/cloud`：云存档列表（标题、大小、更新时间），查看 JSON 弹窗、下载 JSON、移除，空状态。
-- `#/account`：站点账户信息（昵称、邮箱、站点用户名、账户 ID，`user.nickname`）、退出登录、已绑定 B 站账号列表（头像、昵称、mid、等级）、合并规则说明、解绑。
+- `#/account`：站点 / B 站账户信息、退出登录、已绑定 B 站账号列表（头像、昵称、mid、等级）、合并规则说明、B 站独立登录时的“登录站点账号并绑定”、解绑。
 - `#/support`：支持文案与链接按钮，反复说明支持完全可选。
+- `/bili-login.html`：网页 B 站登录 / 绑定页面，默认短信验证码，也可切换密码或二维码；短信 / 密码方式含极验验证码。
+- `/play/<slug>/<id>-v<version>/`：网页启动器外壳（同源 iframe 承载 Toy 内页）；右上角有账号 / 登录 / 齿轮。
+- `/play/.../index.html`：服务端代理的 Toy 内页，注入网页适配层；右上角齿轮可逐项开关支持判定，设置面板内有收藏与云存档同步按钮。
 
-未登录时显示居中的登录 / 注册卡片，带“无需邮箱验证码；这是自托管个人服务”的提示。注册表单字段为邮箱、昵称（可选）、密码；昵称留空时由邮箱前缀生成（≤20 字符）。顶栏有品牌、连接状态点、昵称与登录 / 退出按钮。收藏与云存档由启动器写入；网页端提供查看、打开 / 下载与移除。
+未登录时显示公开 Toy 广场，也可进入站点账号登录 / 注册卡片，带“无需邮箱验证码；这是自托管个人服务”的提示。注册表单字段为邮箱、昵称（可选）、密码；昵称留空时由邮箱前缀生成（≤20 字符）。顶栏有品牌、连接状态点、昵称与登录 / 退出按钮。收藏与云存档可由网页启动器或 Windows 启动器写入；网页端提供查看、打开 / 下载与移除。
 
-样式：深海军蓝背景、青色（`#5be1ff`）与琥珀色（`#f5bb5b`）点缀、星点与网格、玻璃面板、Bahnschrift/DIN 风格标题字体（带中文回退）、等宽数字、大写微标签。无任何外部资源。
+样式：`skylin.xin` 主页的编辑排版风格（奶油纸面、墨黑、红色点缀、衬线大标题、黑色药丸按钮、发丝细线）。Toy 内页为代理的 B 站内容，会加载作品自身的资源。
 
 ---
 
@@ -340,7 +364,7 @@ $env:TOY_HUB_TEST_PORT = "8790"; python smoke_test.py
 
 `smoke_test.py` 只用标准库：在测试进程内启动**假的站点账户中心**（实现 chat-app 的 `/api/auth/register|login|logout|me` 契约）和**假的 B 站 Toy 广场上游**（`/x/toy/plaza/*`），再用当前 Python 启动 `server.py`（测试端口默认 `8789`、临时数据目录、临时 `support.json`、`TOY_HUB_AUTH_BASE` / `TOY_HUB_BILI_BASE` 指向假上游），然后用 `urllib` 跑完整流程，最后停止服务并清理临时目录。失败时返回非零退出码并打印服务端日志尾部。
 
-覆盖内容（最近一次：**130 项全部通过**）：
+覆盖内容（最近一次：**165 项全部通过**）：
 
 1. `/api/health`、静态资源、相对资源路径、`apiUrl`/`siteAuthUrl` 用法、CORS 预检、路径穿越；Toy Hub 不再提供 `/api/auth/register|login|logout`。
 2. 假账户中心注册 / 重复邮箱 `409`；Toy Hub `/api/auth/me` 对 SSO Bearer、`skylin_sso` Cookie 的校验；无效 / 被吊销令牌返回 `401`。
@@ -351,6 +375,9 @@ $env:TOY_HUB_TEST_PORT = "8790"; python smoke_test.py
 7. 解绑：吊销被移除的 `bili_token`、其余关联与数据保留、幂等、别人的 `mid` → `409`、解绑后再 `/api/bili/login` 得到新的独立身份且不继承数据。
 8. 支持配置热读取（`webpage/project_url/bilibili/message`）与坏 JSON 回退、公开统计与数据库一致、错误格式、密码哈希不泄露。
 9. Toy 广场公开代理：默认分页、分类过滤、搜索、推荐、每周、数据归一化、CORS/no-store、上游传参、上游失败 `502`、非法分类 / 模式 / 空关键词 `400`；不需要登录。
+9b. 网页 Toy 运行器：`/play/...` 外壳、同源 iframe、内页代理、官方 SDK 移除、适配层注入、CSP、gzip 资源解压、路径穿越与缺失资源 `404`。
+9c. 网页 B 站密码登录：极验参数、密码 RSA 加密提交、错误验证码 `401`、风控 `403`、HttpOnly 会话 Cookie、Toy Hub 登录态、退出清理、与站点账号自动合并、合并后可解绑。
+9d. 网页 B 站短信 / 二维码登录：短信发送、错误手机号、错误验证码、短信登录会话、二维码生成、未扫 / 已扫 / 失效 / 成功四态、二维码会话。
 10. 假账户中心停机后：SSO 请求返回 `503`；已合并 / 独立 B 站令牌仍可用（不依赖 chat-app）；此时绑定返回 `503`。
 
 浏览器端（用 Caddy 风格代理 + 假 chat-app 的手工验证）也已跑通：在 `http://127.0.0.1:8794/project/toy-hub/` 下注册（空昵称派生）、登出、登录、`/api/auth/*` 走站点根、Toy Hub API 走前缀，收藏 / 云存档 / 合并数据与支持链接均正常。
@@ -361,11 +388,12 @@ $env:TOY_HUB_TEST_PORT = "8790"; python smoke_test.py
 
 - **默认只监听 `127.0.0.1`，使用明文 HTTP。** 对外服务时放在带 HTTPS 的反向代理后；CORS 为 `*` 是个人工具的取舍（未发送 `Allow-Credentials`，跨源脚本不能读取 Cookie 鉴权响应）。任何拿到 SSO 令牌或 B 站令牌的客户端都能代表对应身份，请妥善保管。
 - **Toy Hub 不保存邮箱密码**；邮箱身份由 chat-app 校验。站点令牌每次请求都向 `<TOY_HUB_AUTH_BASE>/api/auth/me` 重新验证，没有本地会话可被伪造。chat-app 不可用时返回 `503`，不会误判为未登录或放行。
-- **B 站身份是启动器断言的**（按产品需求，不做 B 站 OAuth 校验）：能调用 `/api/bili/login` 并知道某个 `mid` 的人可以取得该 `mid` 当前关联身份的令牌。因此该服务**只应运行在自己的电脑或可信网络中**，不要把端口直接暴露到公网。
-- `bili_token` 为了让 `/api/bili/login` 反复返回同一令牌，按需求**明文存放在 `bili_links.bili_token`**；请保护 `data/toyhub.db`。解绑即吊销。B 站令牌不能用于绑定 / 解绑。
+- **B 站身份可以由启动器断言，也可以由网页验证码 / 密码 / 二维码登录取得**：`/api/bili/login` 仍不校验 B 站身份，能调用它并知道某个 `mid` 的人可以取得该 `mid` 当前关联身份的令牌；网页登录 `/api/bili/web/*` 则向 B 站实际完成一次登录校验，但不保存密码、短信验证码或 B 站 Cookie。因此服务应部署在 HTTPS 与可信来源之后，不要把管理端口直接暴露到公网。
+- **网页 B 站登录会经服务端转发一次密码 / 短信验证码**：只在用户明确提交时发生，服务端不落库；如不接受这一点，请使用游客模式或 Windows 启动器，不要使用网页 B 站登录。
+- `bili_token` 为了让 `/api/bili/login` 反复返回同一令牌，按需求**明文存放在 `bili_links.bili_token`**；请保护 `data/toyhub.db`。解绑即吊销。仅有 B 站令牌时不能调用绑定 / 解绑；已合并的浏览器会话同时带有有效站点 Cookie 时按站点身份处理。
 - `email_users` 只是 SSO 用户信息的缓存（id / email / nickname），不是本地账户表，没有密码或会话字段。
 - 网页登录后仅在内存中保留 SSO 令牌，不写 `localStorage`；Cookie 为 `skylin_sso`（由 chat-app 设置，`Domain=.skylin.xin; HttpOnly`）。Toy Hub 只转发该 Cookie 的值。
-- 页面输出全部转义；CSP 限制脚本仅同源，禁止被 iframe 嵌入；用户可控的收藏 / 头像 / 封面 / 支持链接只允许 `http(s)` 或站内相对路径。站点登录使用绝对路径 `/api/auth/*` 是刻意设计（与站点账户中心同源）。
+- 页面输出全部转义；CSP 限制脚本仅同源，禁止被 iframe 嵌入；用户可控的收藏 / 头像 / 封面 / 支持链接只允许 `http(s)` 或站内相对路径。站点登录使用绝对路径 `/api/auth/*` 是刻意设计（与站点账户中心同源）。`bili-login.html` 与 `/play/...` 为了加载极验 / Toy 自身资源使用更宽的 CSP，属于显式例外。
 - 没有速率限制、登录失败锁定；这些由 chat-app / 反向代理负责。Toy Hub 不发送邮件。
 - 合并只发生在“独立 B 站身份 → 站点账户”方向，**站点账户之间永不自动合并**（`409`）。
 - 备份：停服后复制 `data/toyhub.db`（或连同 `-wal` / `-shm`）；运行中可使用 SQLite 在线备份。不要只复制主库而忽略 WAL 文件。
@@ -375,7 +403,7 @@ $env:TOY_HUB_TEST_PORT = "8790"; python smoke_test.py
 ## 9. 已知限制
 
 - 网页登录 / 注册 / 登出依赖同一站点源下的 chat-app `/api/auth/*`；本机单独运行 Toy Hub（`:8788`）时这些路径不可用。API 仍可直接带令牌调用，测试使用 `smoke_test.py` 的假账户中心。
-- B 站身份未与 B 站官方校验；按“启动器断言”设计。独立 B 站身份没有邮箱 / 密码，只能在启动器中使用；它只能被某个站点账户通过绑定 `mid` 合并进去。
+- `/api/bili/login` 的 B 站身份仍为“启动器断言”；网页 `/api/bili/web/login` 则会向 B 站实际校验一次账号密码。网页端不提供 `getIdentityToken` 等服务端身份令牌，部分依赖该能力的 Toy 可能无法完整运行。
 - 一个 `mid` 同时只能属于一个身份；解绑后的重新登录会得到新的独立身份（不继承已合并的数据）。
 - 合并后，`bili_token` 返回的站点账户昵称 / 邮箱来自 `email_users` 缓存；若该站点账户长期未访问 Toy Hub 且缓存为空（正常绑定路径总会写入），邮箱 / 昵称可能为空。
 - 网页端不提供收藏 / 云存档的新增或编辑（由启动器通过 API 写入；API 本身支持 PUT）。

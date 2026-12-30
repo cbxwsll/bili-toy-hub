@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#f3eed9">
   <meta name="color-scheme" content="light">
-  <meta name="description" content="BiliToy Hub — Bilibili Toy 启动器的自托管配套服务：收藏同步、云存档与 B 站账号联合。无需邮箱验证码，没有任何关注、点赞、投币门槛。">
+  <meta name="description" content="BiliToy Hub — Bilibili Toy 网页启动器与自托管配套服务：网页直接进入 Toy、可选的 B 站账号登录、支持判定改写、收藏与云存档。无需扫码，没有关注、点赞、投币门槛。">
   <title>sky林 · TOY HUB</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect width='40' height='40' rx='8' fill='%23f3eed9'/%3E%3Cpath d='M20 5l13 7.5v15L20 35 7 27.5v-15L20 5z' fill='none' stroke='%23141210' stroke-width='2'/%3E%3Crect x='15' y='15' width='10' height='10' rx='2' fill='none' stroke='%23141210' stroke-width='1.6'/%3E%3Ccircle cx='20' cy='20' r='1.6' fill='%23b3261e'/%3E%3C/svg%3E">
   <!-- Relative asset URLs so the page works at / and under a reverse-proxy prefix. -->
@@ -205,7 +205,7 @@
     <!-- Logged-out view: centered login / register card. -->
     <section class="auth" id="authView" hidden aria-labelledby="authHeroTitle">
       <div class="auth__hero">
-        <p class="eyebrow">SELF-HOSTED COMPANION <span class="slash">//</span> BILITOY LAUNCHER</p>
+        <p class="eyebrow">SELF-HOSTED WEB LAUNCHER <span class="slash">//</span> BILITOY</p>
         <h1 id="authHeroTitle">把玩具收藏、云存档与 B 站身份，<br><em>收进同一个节点。</em></h1>
         <p class="auth__lead">Toy 广场无需登录即可浏览并启动 B 站 Toy。登录站点账号（skylin.xin）后，才会用到收藏同步、云存档与 B 站账号联合；邮箱账号与 B 站账号绑定后，用任意方式登录都会进入同一个账户。</p>
         <ul class="auth__chips" aria-label="主要功能">
@@ -259,7 +259,7 @@
           </button>
         </form>
 
-        <p class="auth-card__foot">本页登录使用站点统一账户（skylin.xin），Toy Hub 不保存你的密码。B 站账号可在启动器中直接登录；绑定后两种方式会进入同一个账户。</p>
+              <p class="auth-card__foot">本页登录使用站点统一账户（skylin.xin），Toy Hub 不保存你的密码。B 站账号可直接在网页里登录；先登录站点账号再登录 B 站账号会自动合并。</p>
       </div>
 
       <p class="auth-back"><button class="linklike" id="guestPlazaBtn" type="button">← 不登录，先逛 Toy 广场</button></p>
@@ -285,9 +285,12 @@
             <div class="view-head__copy">
               <p class="eyebrow">TOY PLAZA <span class="slash">//</span> 实时广场</p>
               <h1 class="view-title" id="toysTitle">Toy 广场 <span class="count-badge" id="toyTotal">0</span></h1>
-              <p class="view-sub">实时读取 B 站 Toy 广场的全部公开作品。「启动器启动」会调用本机 BiliToyLauncher（齿轮与支持判定改写生效）；「B 站打开」直接在浏览器进入。无需登录即可浏览；登录只用于收藏、云存档与账户。</p>
+              <p class="view-sub">实时读取 B 站 Toy 广场的全部公开作品。「进入游戏」由网页启动器直接承载，支持判定改写默认生效；「B 站打开」是官方页面备选。无需登录即可浏览与游玩；B 站登录是可选的，登录后会保留状态并让作品读取真实账号资料。</p>
             </div>
-            <button class="btn btn--ghost btn--sm" type="button" id="toysRefresh"><svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg><span>刷新</span></button>
+            <div class="view-head__actions">
+              <a class="btn btn--primary btn--sm" href="bili-login.html"><svg class="icon" aria-hidden="true"><use href="#i-user"></use></svg><span>B 站账号 / 绑定</span></a>
+              <button class="btn btn--ghost btn--sm" type="button" id="toysRefresh"><svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg><span>刷新</span></button>
+            </div>
           </header>
 
           <section class="panel panel--padded toys-toolbar" aria-label="筛选 Toy">
@@ -312,7 +315,7 @@
               <span id="toysInfo">正在加载 Toy 广场…</span>
               <span class="toys-source">B 站 Toy 实时接口</span>
             </div>
-            <p class="hint toys-hint">首次使用「启动器启动」前，请先运行过一次 BiliToyLauncher（它会注册 bilitoy:// 协议）。没有安装启动器时请用「B 站打开」；未登录 B 站也不会阻止启动，支持判定仍可改写。</p>
+            <p class="hint toys-hint">网页启动器不依赖 Windows 程序。「进入游戏」后可用右上角齿轮逐项开关支持判定；「B 站账号 / 绑定」可登录真实 B 站账号并保留登录状态，不登录也能以游客继续游玩。</p>
           </section>
 
           <div class="fav-grid" id="toysGrid"></div>
@@ -432,7 +435,7 @@
             <div class="view-head__copy">
               <p class="eyebrow">FAVORITES <span class="slash">//</span> 收藏</p>
               <h1 class="view-title" id="favTitle">我的收藏 <span class="count-badge" id="favCount">0</span></h1>
-              <p class="view-sub">收藏由启动器写入；这里可以查看、打开与移除。移除只影响当前账户。</p>
+          <p class="view-sub">收藏可在启动器或 Toy Hub 网页里保存；这里可以查看、打开与移除。移除只影响当前账户。</p>
             </div>
             <button class="btn btn--ghost btn--sm" type="button" id="favRefresh"><svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg><span>刷新</span></button>
           </header>
@@ -442,7 +445,7 @@
           <div class="empty panel" id="favEmpty" hidden>
             <span class="empty__icon"><svg class="icon" aria-hidden="true"><use href="#i-star"></use></svg></span>
             <h2>还没有收藏</h2>
-            <p>在启动器里点一下收藏，玩具就会出现在这里。收藏与账户绑定，绑定 B 站账号后两边会合并。</p>
+            <p>在启动器或 Toy Hub 网页里收藏一个 Toy，它就会出现在这里。收藏与账户绑定，绑定 B 站账号后两边会合并。</p>
             <button class="btn btn--ghost btn--sm" type="button" data-action="refresh-favorites"><svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg><span>重新加载</span></button>
           </div>
         </section>
@@ -453,7 +456,7 @@
             <div class="view-head__copy">
               <p class="eyebrow">CLOUD SAVES <span class="slash">//</span> 云存档</p>
               <h1 class="view-title" id="cloudTitle">云存档 <span class="count-badge" id="cloudCount">0</span></h1>
-              <p class="view-sub">云存档由启动器上传；这里可以查看 JSON、下载备份与移除。单个存档最大 1 MB。</p>
+          <p class="view-sub">云存档可由启动器上传，或在 Toy Hub 网页里保存；这里可以查看 JSON、下载备份与移除。单个存档最大 1 MB。</p>
             </div>
             <button class="btn btn--ghost btn--sm" type="button" id="cloudRefresh"><svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg><span>刷新</span></button>
           </header>
@@ -463,7 +466,7 @@
           <div class="empty panel" id="cloudEmpty" hidden>
             <span class="empty__icon"><svg class="icon" aria-hidden="true"><use href="#i-cloud"></use></svg></span>
             <h2>还没有云存档</h2>
-            <p>在启动器里保存一次进度，云存档就会出现在这里，可随时预览或下载 JSON 备份。</p>
+            <p>在启动器或 Toy Hub 网页里保存一次进度，云存档就会出现在这里，可随时预览或下载 JSON 备份。</p>
             <button class="btn btn--ghost btn--sm" type="button" data-action="refresh-cloud"><svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg><span>重新加载</span></button>
           </div>
         </section>
@@ -474,7 +477,7 @@
             <div class="view-head__copy">
               <p class="eyebrow">ACCOUNT <span class="slash">//</span> 账户</p>
               <h1 class="view-title" id="accountTitle">账户与身份</h1>
-              <p class="view-sub">邮箱账号由站点统一账户（skylin.xin）提供；B 站账号可以先独立存在；用站点账号在启动器中绑定 B 站账号后，任一方式登录都进入同一个账户；B 站账号可通过启动器创建/登录。</p>
+              <p class="view-sub">邮箱账号由站点统一账户（skylin.xin）提供；B 站账号可以直接在网页里登录，也可以先独立存在；先登录站点账号再登录 B 站账号会自动合并，或者由站点账号主动绑定后进入同一个账户。</p>
             </div>
           </header>
 
@@ -503,15 +506,20 @@
               </div>
               <p class="merge-note">
                 <svg class="icon" aria-hidden="true"><use href="#i-info"></use></svg>
-                <span>邮箱账号与 B 站账号可以先独立存在；用站点账号在启动器中绑定 B 站账号后，任一方式登录都进入同一个账户；B 站账号可通过启动器创建/登录。站点统一账户负责邮箱身份，Toy Hub 不保存密码。</span>
+                <span>B 站账号可以通过网页直接登录（不需要扫码）；先登录站点账号再登录 B 站账号，会自动合并收藏与云存档。站点统一账户负责邮箱身份，Toy Hub 不保存邮箱密码、B 站密码或 B 站 Cookie。</span>
               </p>
-              <p class="hint">绑定由启动器发起：B 站账号独立使用期间的收藏与云存档会并入当前站点账号——同一收藏以站点账号为准；同一云存档保留更新时间较新的一份（时间相同则保留站点账号的）。若该 B 站账号已属于另一个站点账号，则不会自动合并。</p>
+              <p class="hint">网页端即可登录 / 绑定：B 站账号独立使用期间的收藏与云存档会并入当前站点账号——同一收藏以站点账号为准；同一云存档保留更新时间较新的一份（时间相同则保留站点账号的）。若该 B 站账号已属于另一个站点账号，则不会自动合并。</p>
+              <p><a class="btn btn--primary btn--sm" href="bili-login.html"><svg class="icon" aria-hidden="true"><use href="#i-user"></use></svg><span>网页登录 / 绑定 B 站</span></a></p>
+              <div id="accountBindSiteWrap" hidden>
+                <p class="hint hint--amber">当前是 B 站独立登录。登录站点账号后，会把当前 B 站账号以及它名下的收藏 / 云存档合并到站点账号。</p>
+                <button class="btn btn--ghost btn--sm" type="button" id="accountSiteLoginBtn"><svg class="icon" aria-hidden="true"><use href="#i-link"></use></svg><span>登录站点账号并绑定 B 站</span></button>
+              </div>
               <ul class="bili-list" id="biliList"></ul>
               <div class="mini-empty" id="biliEmpty" hidden>
                 <svg class="icon" aria-hidden="true"><use href="#i-link"></use></svg>
-                <p>还没有绑定 B 站账号。在启动器中使用“绑定 B 站”后，这里会出现对应的账号。</p>
+                <p>还没有绑定 B 站账号。点上面的「网页登录 / 绑定 B 站」登录一次即可。</p>
               </div>
-              <p class="hint hint--amber">解除绑定需要使用站点账号登录，并会立即吊销该 B 站账号对应的启动器令牌；B 站令牌本身不能绑定或解绑。</p>
+              <p class="hint hint--amber">解除绑定需要使用站点账号登录；B 站独立登录状态下可退出 B 站登录，但绑定 / 解绑由站点账号管理。所有操作都不会修改 B 站服务器上的关注、三连或充电状态。</p>
             </section>
           </div>
         </section>
@@ -544,7 +552,7 @@
               </div>
               <ul class="check-list">
                 <li><svg class="icon" aria-hidden="true"><use href="#i-check"></use></svg><span>关注、点赞、投币、收藏、充电都只是支持作者的表达方式，全部可选。</span></li>
-                <li><svg class="icon" aria-hidden="true"><use href="#i-check"></use></svg><span>启动器与本服务不会以关注、点赞、投币、充电或任何“验证”作为使用前提。</span></li>
+            <li><svg class="icon" aria-hidden="true"><use href="#i-check"></use></svg><span>网页启动器与本服务不会以关注、点赞、投币、充电或任何“验证”作为使用前提。</span></li>
                 <li><svg class="icon" aria-hidden="true"><use href="#i-check"></use></svg><span>不关注、不点赞、不投币、不充电，照样可以注册、收藏、使用云存档与绑定 B 站账号。</span></li>
                 <li><svg class="icon" aria-hidden="true"><use href="#i-check"></use></svg><span>注册不需要邮箱验证码，没有任何任务解锁或验证步骤；注册完成即拥有全部功能。</span></li>
               </ul>
@@ -594,13 +602,13 @@
     <div class="first-run__panel" role="document">
       <p class="eyebrow">FIRST RUN <span class="slash">//</span> 使用前必读</p>
       <h2 id="firstRunTitle">仅供学习与教育目的</h2>
-      <p class="first-run__lead">这个 Toy Hub 网页与启动器共同构成自托管配套服务。它不是 B 站官方服务，也不代表 B 站立场。</p>
+      <p class="first-run__lead">这个 Toy Hub 网页本身就是网页启动器，同时提供自托管配套服务。它不是 B 站官方服务，也不代表 B 站立场。</p>
       <div class="first-run__warning">
         <strong>教育目的声明（请务必阅读）</strong>
         <span>本项目的全部代码、文档与构建物仅供学习、研究、教育目的使用。禁止商业用途；禁止用于违反哔哩哔哩用户协议、著作权或其他法律法规的行为。使用本工具产生的一切后果由使用者自行承担。</span>
       </div>
       <ul class="first-run__list">
-        <li>本项目不修改 B 站服务器上的账号、关注、投币或充电状态；启动器齿轮只在本机前端改写作品读取到的判定，可能影响作品自身的关注 / 三连 / 充电门槛。请勿用于规避付费或违反平台规则。</li>
+        <li>本项目不修改 B 站服务器上的账号、关注、投币或充电状态；网页启动器只在本机前端改写作品读取到的判定，可能影响作品自身的关注 / 三连 / 充电门槛。请勿用于规避付费或违反平台规则。</li>
         <li><strong>Toy 自身的官方云存档由哔哩哔哩及作品作者提供，与本项目无关。</strong>Toy Hub 只保存你在作品齿轮里主动备份的副本，不对 Toy 云存档的完整性、可用性或丢失负责；相关疑问请不要联系本项目作者。</li>
         <li>Toy Hub 的邮箱账号来自本站统一账号体系，B 站账号可以独立存在，也可以由你主动联合；关注、点赞、投币、充电都不是使用条件。</li>
         <li>如果你喜欢作品，请支持作者；不要将本工具用于违反平台规则或法律法规的行为。</li>

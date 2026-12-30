@@ -33,6 +33,10 @@ Environment:
 
 from __future__ import annotations
 
+import base64
+import gzip
+import html
+import http.cookiejar
 import json
 import os
 import re
@@ -42,12 +46,13 @@ import sys
 import traceback
 import urllib.error
 import urllib.request
+import zlib
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlencode, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 
 APP_NAME = "BiliToy Hub"
 VERSION = "2.0.0"
@@ -83,6 +88,7 @@ if not 1 <= PORT <= 65535:
 AUTH_BASE = (os.environ.get("TOY_HUB_AUTH_BASE") or "http://127.0.0.1:8080").strip().rstrip("/")
 AUTH_TIMEOUT = 6.0
 SSO_COOKIE = "skylin_sso"
+WEB_BILI_COOKIE = "toyhub_bili"
 
 # Public Bilibili Toy plaza upstream.  Browsers cannot call api.bilibili.com
 # directly from this origin (CORS), so the public toy list is fetched here.
@@ -92,6 +98,31 @@ BILI_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
+
+# BiliToy Web runtime.  Toy inner pages live on www.bilitoy.com and are
+# proxied below our own origin so the site can run them without a browser
+# extension or the Windows launcher.  Passport is used only for the optional
+# web Bilibili login; passwords are never stored.
+PLAY_BASE = (os.environ.get("TOY_HUB_PLAY_BASE") or "https://www.bilibilitoy.com").strip().rstrip("/")
+PASSPORT_BASE = (
+    os.environ.get("TOY_HUB_PASSPORT_BASE") or "https://passport.bilibili.com"
+).strip().rstrip("/")
+PLAY_UPSTREAM_TIMEOUT = 25.0
+PLAY_MAX_BYTES = 64 * 1024 * 1024
+PLAY_SHIM_VERSION = "1"
+
+PLAY_CSP = (
+    "default-src 'self' https: http: data: blob:; "
+    "script-src 'self' 'unsafe-inline' 'unsafe-eval' https: http:; "
+    "style-src 'self' 'unsafe-inline' https: http:; "
+    "img-src 'self' data: blob: https: http:; "
+    "media-src 'self' data: blob: https: http:; "
+    "font-src 'self' data: https: http:; "
+    "connect-src 'self' https: http:; frame-src 'self' data: blob: https: http:; "
+    "worker-src 'self' blob:; object-src 'none'; base-uri 'self'; "
+    "form-action 'self' https: http:; frame-ancestors 'self'"
+)
+BILI_LOGIN_CSP = PLAY_CSP.replace("frame-ancestors 'self'", "frame-ancestors 'none'")
 TOY_CATEGORIES = ("ALL", "GAME", "INTERACTIVE_PLAY", "TOOL", "TEST", "GUIDE", "COLLECTION", "OTHER")
 TOY_PAGE_SIZE_DEFAULT = 24
 TOY_PAGE_SIZE_MAX = 48
@@ -109,6 +140,12 @@ DEFAULT_SUPPORT = {
 }
 
 MID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+PLAY_PATH_RE = re.compile(
+    r"^/play/([A-Za-z0-9_.-]{1,80})/([0-9]{1,40})-v([0-9]{1,12})(/.*)?$"
+)
+PLAY_SHIM_FILES = {
+    "play-shim.js": "text/javascript; charset=utf-8",
+}
 
 
 # --------------------------------------------------------------------------- #
@@ -220,6 +257,19 @@ def normalize_toy(raw) -> dict | None:
         except (TypeError, ValueError):
             return 0
 
+    try:
+        path = urlsplit(url).path
+    except ValueError:
+        path = ""
+    slug_match = re.search(r"/toy/([^/]+)", path)
+    slug = unquote(slug_match.group(1)) if slug_match else ""
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", slug) or slug in (".", ".."):
+        slug = ""
+    version = as_int(raw.get("version") or 0)
+    play_path = ""
+    if slug and version > 0:
+        play_path = "play/{}/{}-v{}/".format(quote(slug, safe=""), quote(str(toy_id), safe=""), version)
+
     return {
         "id": toy_id,
         "title": title,
@@ -230,8 +280,333 @@ def normalize_toy(raw) -> dict | None:
         "author_mid": as_int(user.get("mid") or raw.get("author_mid") or 0),
         "author_face": _toy_text(user.get("face") or raw.get("author_face") or "", 500),
         "play_count": as_int(raw.get("play_count") or 0),
-        "version": as_int(raw.get("version") or 0),
+        "version": version,
+        "slug": slug,
+        "play_path": play_path,
     }
+
+
+def toy_detail(toy_id: str) -> dict:
+    """Fetch one Toy's public metadata for the web runner (author info, version)."""
+    try:
+        data = bili_toy_json("/x/toy/detail?" + urlencode({"id": toy_id}))
+    except ApiError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+# --------------------------------------------------------------------------- #
+# Bilibili web login (passport) - optional, no QR and no stored password
+# --------------------------------------------------------------------------- #
+def _der_read(data: bytes, offset: int):
+    """Read one DER TLV; return (tag, value, next_offset)."""
+    if offset >= len(data):
+        raise ValueError("truncated DER")
+    tag = data[offset]
+    offset += 1
+    if offset >= len(data):
+        raise ValueError("truncated DER length")
+    first = data[offset]
+    offset += 1
+    if first < 0x80:
+        length = first
+    else:
+        count = first & 0x7F
+        if count == 0 or count > 4 or offset + count > len(data):
+            raise ValueError("invalid DER length")
+        length = int.from_bytes(data[offset:offset + count], "big")
+        offset += count
+    end = offset + length
+    if end > len(data):
+        raise ValueError("truncated DER value")
+    return tag, data[offset:end], end
+
+
+def _rsa_public_numbers_from_pem(pem: str):
+    """Parse an X.509 SubjectPublicKeyInfo PEM into (modulus, exponent)."""
+    lines = [
+        line.strip()
+        for line in (pem or "").splitlines()
+        if line.strip() and not line.strip().startswith("-----")
+    ]
+    if not lines:
+        raise ValueError("empty public key")
+    der = base64.b64decode("".join(lines))
+    tag, top, _ = _der_read(der, 0)
+    if tag != 0x30:
+        raise ValueError("not a SubjectPublicKeyInfo")
+    pos = 0
+    _, _, pos = _der_read(top, pos)          # AlgorithmIdentifier
+    tag, bits, _ = _der_read(top, pos)       # BIT STRING
+    if tag != 0x03 or not bits:
+        raise ValueError("missing public key bit string")
+    if bits[0] != 0:
+        raise ValueError("unsupported unused-bit count")
+    inner = bits[1:]
+    tag, seq, _ = _der_read(inner, 0)
+    if tag != 0x30:
+        raise ValueError("not an RSAPublicKey")
+    pos = 0
+    tag, mod, pos = _der_read(seq, pos)
+    if tag != 0x02:
+        raise ValueError("missing RSA modulus")
+    tag, exp, pos = _der_read(seq, pos)
+    if tag != 0x02:
+        raise ValueError("missing RSA exponent")
+    return int.from_bytes(mod, "big"), int.from_bytes(exp, "big")
+
+
+def _rsa_encrypt_pkcs1v15(message: bytes, modulus: int, exponent: int) -> bytes:
+    """RSAES-PKCS1-v1_5 encryption using the standard library only."""
+    size = (modulus.bit_length() + 7) // 8
+    if len(message) > size - 11:
+        raise ValueError("message too long for RSA key")
+    padding_len = size - len(message) - 3
+    padding = bytearray()
+    while len(padding) < padding_len:
+        byte = secrets.randbelow(255) + 1  # never zero
+        padding.append(byte)
+    encoded = b"\x00\x02" + bytes(padding) + b"\x00" + message
+    number = pow(int.from_bytes(encoded, "big"), exponent, modulus)
+    return number.to_bytes(size, "big")
+
+
+def encrypt_bili_password(password: str, pem: str, salt: str) -> str:
+    modulus, exponent = _rsa_public_numbers_from_pem(pem)
+    encrypted = _rsa_encrypt_pkcs1v15((salt + password).encode("utf-8"), modulus, exponent)
+    return base64.b64encode(encrypted).decode("ascii")
+
+
+def _bili_passport_request(path: str, form: dict | None = None, opener=None, extra=None):
+    """Call a passport endpoint and return (json_payload, cookie_jar)."""
+    headers = {
+        "User-Agent": BILI_USER_AGENT,
+        "Referer": "https://passport.bilibili.com/login",
+        "Accept": "application/json, text/plain, */*",
+    }
+    if extra:
+        headers.update(extra)
+    data = None
+    if form is not None:
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+        headers["Origin"] = "https://passport.bilibili.com"
+        data = urlencode(form).encode("utf-8")
+    request = urllib.request.Request(PASSPORT_BASE + path, data=data, headers=headers, method="POST" if data else "GET")
+    jar = http.cookiejar.CookieJar()
+    own_opener = opener is None
+    if own_opener:
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+    try:
+        with opener.open(request, timeout=BILI_TIMEOUT) as response:
+            raw = response.read(2 * 1024 * 1024 + 1)
+    except urllib.error.HTTPError as exc:
+        raise ApiError(502, "B 站登录接口暂时不可用（HTTP {}）".format(exc.code))
+    except (urllib.error.URLError, TimeoutError, OSError):
+        raise ApiError(502, "无法连接 B 站登录接口，请稍后再试")
+    if len(raw) > 2 * 1024 * 1024:
+        raise ApiError(502, "B 站登录接口返回的数据过大")
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise ApiError(502, "B 站登录接口返回了无法解析的数据")
+    if not isinstance(payload, dict):
+        raise ApiError(502, "B 站登录接口返回了错误")
+    return payload, jar
+
+
+def bili_web_captcha() -> dict:
+    payload, _ = _bili_passport_request("/x/passport-login/captcha?source=main_web")
+    if payload.get("code") != 0:
+        raise ApiError(502, "B 站验证码接口暂时不可用")
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    geetest = data.get("geetest") if isinstance(data.get("geetest"), dict) else {}
+    gt = str(geetest.get("gt") or "")
+    challenge = str(geetest.get("challenge") or "")
+    token = str(data.get("token") or "")
+    if not gt or not challenge or not token:
+        raise ApiError(502, "B 站验证码接口没有返回完整参数")
+    return {"gt": gt, "challenge": challenge, "token": token, "type": str(data.get("type") or "geetest")}
+
+
+def _bili_profile_from_jar(jar) -> dict:
+    """Read the real Bilibili profile using the cookies from a successful login."""
+    if not any(cookie.name == "SESSDATA" for cookie in jar):
+        raise ApiError(401, "B 站登录未返回登录态；如果触发安全校验，请稍后重试")
+    cookie_header = "; ".join("{}={}".format(cookie.name, cookie.value) for cookie in jar)
+    nav_request = urllib.request.Request(
+        BILI_BASE + "/x/web-interface/nav",
+        headers={
+            "User-Agent": BILI_USER_AGENT,
+            "Referer": "https://www.bilibili.com/",
+            "Cookie": cookie_header,
+            "Accept": "application/json, text/plain, */*",
+        },
+    )
+    try:
+        with urllib.request.urlopen(nav_request, timeout=BILI_TIMEOUT) as response:
+            raw = response.read(2 * 1024 * 1024)
+    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError):
+        raise ApiError(502, "B 站登录成功，但读取账号资料失败，请稍后再试")
+    try:
+        nav = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise ApiError(502, "B 站账号资料返回了无法解析的数据")
+    data = nav.get("data") if isinstance(nav, dict) and isinstance(nav.get("data"), dict) else {}
+    if nav.get("code") != 0 or not data.get("isLogin"):
+        raise ApiError(401, "B 站登录未生效或登录态已失效")
+    return {
+        "mid": str(data.get("mid") or ""),
+        "uname": str(data.get("uname") or "B 站用户")[:80],
+        "face": str(data.get("face") or "")[:2048],
+        "level": int((data.get("level_info") or {}).get("current_level") or data.get("level") or 0),
+    }
+
+
+def bili_web_login(username: str, password: str, token: str, challenge: str, validate: str, seccode: str) -> dict:
+    """Exchange Bilibili credentials for a real profile.  Password/cookies are not stored."""
+    key_payload, _ = _bili_passport_request("/x/passport-login/web/key")
+    if key_payload.get("code") != 0 or not isinstance(key_payload.get("data"), dict):
+        raise ApiError(502, "B 站登录公钥接口暂时不可用")
+    key_data = key_payload["data"]
+    try:
+        encrypted = encrypt_bili_password(password, str(key_data.get("key") or ""), str(key_data.get("hash") or ""))
+    except (ValueError, TypeError):
+        raise ApiError(502, "无法加密登录参数，请稍后再试")
+
+    jar = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+    form = {
+        "source": "main_web",
+        "username": username,
+        "password": encrypted,
+        "keep": "true",
+        "token": token,
+        "challenge": challenge,
+        "validate": validate,
+        "seccode": seccode,
+    }
+    payload, _ = _bili_passport_request("/x/passport-login/web/login", form=form, opener=opener)
+    code = payload.get("code")
+    if code == 0:
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+        if data.get("status") == 2:
+            raise ApiError(403, "B 站要求手机号验证或安全校验，网页端暂时无法继续；可稍后重试或用游客模式")
+        if data.get("status") not in (None, 0):
+            raise ApiError(401, str(data.get("message") or "B 站登录未完成"))
+    else:
+        messages = {
+            -629: "B 站账号或密码错误",
+            -105: "B 站验证码错误或已过期，请重新获取",
+            -653: "B 站账号和密码不能为空",
+            -662: "B 站登录提交超时，请重新获取验证码",
+            -2001: "B 站登录参数不完整",
+            -2100: "B 站要求先完成手机号或邮箱验证",
+            2400: "B 站登录密钥已过期，请重新获取验证码",
+            2406: "B 站极验校验失败，请重新获取验证码",
+            86000: "B 站密码参数无效，请重新获取验证码",
+        }
+        raise ApiError(401, messages.get(code, "B 站登录失败：{}".format(payload.get("message") or "未知错误")))
+
+    return _bili_profile_from_jar(jar)
+
+
+def bili_web_sms_send(cid: str, tel: str, token: str, challenge: str, validate: str, seccode: str) -> dict:
+    """Ask Bilibili to send a login SMS (Geetest is required by Bilibili)."""
+    form = {
+        "cid": cid,
+        "tel": tel,
+        "source": "main_web",
+        "token": token,
+        "challenge": challenge,
+        "validate": validate,
+        "seccode": seccode,
+    }
+    payload, _ = _bili_passport_request("/x/passport-login/web/sms/send", form=form)
+    code = payload.get("code")
+    if code == 0:
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+        captcha_key = str(data.get("captcha_key") or "")
+        if not captcha_key:
+            raise ApiError(502, "B 站短信接口没有返回验证码 key")
+        return {"captcha_key": captcha_key}
+    messages = {
+        -400: (400, "B 站短信参数错误，请检查手机号"),
+        1002: (400, "手机号格式错误"),
+        86203: (429, "短信发送次数已达上限，请稍后再试"),
+        1003: (429, "验证码已发送，请等待 60 秒后再试"),
+        1025: (403, "该手机号在 B 站存在封禁记录，无法用于登录或绑定"),
+        2400: (401, "B 站登录密钥已过期，请重新获取验证码"),
+        2406: (400, "B 站极验校验失败，请重新获取验证码"),
+    }
+    if code in messages:
+        status, message = messages[code]
+        raise ApiError(status, message)
+    raise ApiError(502, "B 站短信接口暂时不可用（{}）".format(payload.get("message") or code))
+
+
+def bili_web_sms_login(cid: str, tel: str, code: str, captcha_key: str) -> dict:
+    """Finish Bilibili's web SMS login and read the real profile."""
+    jar = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+    form = {
+        "cid": cid,
+        "tel": tel,
+        "code": code,
+        "source": "main_web",
+        "keep": "true",
+        "captcha_key": captcha_key,
+    }
+    payload, _ = _bili_passport_request("/x/passport-login/web/login/sms", form=form, opener=opener)
+    result_code = payload.get("code")
+    if result_code != 0:
+        messages = {
+            -400: "B 站短信登录参数错误",
+            1006: "短信验证码错误，请重新输入",
+            1007: "短信验证码已过期，请重新获取",
+            2400: "B 站登录密钥已过期，请重新获取验证码",
+            2406: "B 站极验校验失败，请重新获取验证码",
+        }
+        raise ApiError(401, messages.get(result_code, "B 站短信登录失败：{}".format(payload.get("message") or "未知错误")))
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    if data.get("status") == 2:
+        raise ApiError(403, "B 站要求手机号验证或安全校验，网页端暂时无法继续；可稍后重试或用游客模式")
+    return _bili_profile_from_jar(jar)
+
+
+def bili_web_qr_generate() -> dict:
+    payload, _ = _bili_passport_request("/x/passport-login/web/qrcode/generate")
+    if payload.get("code") != 0:
+        raise ApiError(502, "B 站二维码接口暂时不可用")
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    url = str(data.get("url") or "")
+    key = str(data.get("qrcode_key") or "")
+    if not url or not key:
+        raise ApiError(502, "B 站二维码接口没有返回完整参数")
+    return {"url": url, "qrcode_key": key}
+
+
+def bili_web_qr_poll(qrcode_key: str) -> dict:
+    """Poll Bilibili's QR login.  Only a successful poll reads the profile."""
+    jar = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+    payload, _ = _bili_passport_request(
+        "/x/passport-login/web/qrcode/poll?" + urlencode({"qrcode_key": qrcode_key}),
+        opener=opener,
+    )
+    if payload.get("code") != 0:
+        raise ApiError(502, "B 站二维码状态接口暂时不可用")
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    status = data.get("code")
+    if status == 0:
+        profile = _bili_profile_from_jar(jar)
+        return {"status": "success", "bili": profile}
+    if status == 86090:
+        return {"status": "scanned"}
+    if status == 86038:
+        return {"status": "expired"}
+    if status == 86101:
+        return {"status": "pending"}
+    return {"status": "error", "message": str(data.get("message") or "未知扫码状态")}
 
 
 # --------------------------------------------------------------------------- #
@@ -330,6 +705,7 @@ CREATE TABLE IF NOT EXISTS favorites (
     poster      TEXT NOT NULL DEFAULT '',
     category    TEXT NOT NULL DEFAULT '',
     author      TEXT NOT NULL DEFAULT '',
+    version     INTEGER NOT NULL DEFAULT 0,
     created_at  TEXT NOT NULL,
     updated_at  TEXT NOT NULL,
     PRIMARY KEY (owner_key, toy_id)
@@ -408,6 +784,9 @@ def init_storage() -> None:
                 for table in LEGACY_TABLES:
                     conn.execute("DROP TABLE IF EXISTS " + table)
         conn.executescript(SCHEMA)
+        favorite_columns = {row["name"] for row in conn.execute("PRAGMA table_info(favorites)").fetchall()}
+        if "version" not in favorite_columns:
+            conn.execute("ALTER TABLE favorites ADD COLUMN version INTEGER NOT NULL DEFAULT 0")
         conn.execute("PRAGMA user_version = {}".format(SCHEMA_VERSION))
 
 
@@ -701,6 +1080,11 @@ class ToyHubHandler(BaseHTTPRequestHandler):
                     self._handle_api(api_method, path)
                 except ApiError as exc:
                     self._send_json(exc.status, {"ok": False, "error": exc.message})
+            elif path == "/play" or path.startswith("/play/"):
+                if method in ("GET", "HEAD"):
+                    self._serve_play(path, head=(method == "HEAD"))
+                else:
+                    self._send_plain(405, "Method Not Allowed", extra_headers=[("Allow", "GET, HEAD")])
             else:
                 if method in ("GET", "HEAD"):
                     self._serve_static(path, head=(method == "HEAD"))
@@ -766,6 +1150,18 @@ class ToyHubHandler(BaseHTTPRequestHandler):
         morsel = jar.get(SSO_COOKIE)
         return morsel.value if morsel and morsel.value else None
 
+    def _bili_cookie(self):
+        raw = self.headers.get("Cookie")
+        if not raw:
+            return None
+        try:
+            jar = SimpleCookie()
+            jar.load(raw)
+        except CookieError:
+            return None
+        morsel = jar.get(WEB_BILI_COOKIE)
+        return morsel.value if morsel and morsel.value else None
+
     def _bili_auth(self, conn, link, via: str) -> dict:
         owner_key = link["owner_key"]
         bili = public_bili(link)
@@ -810,6 +1206,21 @@ class ToyHubHandler(BaseHTTPRequestHandler):
         -> skylin_sso cookie.  `require_site_auth` rejects Bili-token callers
         (used for binding / unbinding Bilibili accounts).
         """
+        # A merged browser session carries both the site cookie and our
+        # Bilibili web cookie.  For operations that require a real site
+        # session (bind / unbind), prefer a valid site cookie over the
+        # Bilibili cookie.  A Bilibili-only token (no site cookie) still gets
+        # the documented 403 below.
+        if require_site_auth:
+            cookie = self._sso_cookie()
+            if cookie:
+                try:
+                    site_user = fetch_sso_user(sso_cookie=cookie)
+                except AuthUnavailable:
+                    raise ApiError(503, "站点账户服务暂不可用，请稍后重试")
+                if site_user is not None:
+                    return self._email_auth(conn, site_user, via="sso_cookie")
+
         bearer = self._bearer_token()
         if bearer:
             link = conn.execute("SELECT * FROM bili_links WHERE bili_token = ?", (bearer,)).fetchone()
@@ -834,6 +1245,14 @@ class ToyHubHandler(BaseHTTPRequestHandler):
                 raise ApiError(403, "此操作需要使用站点账号登录，B 站令牌不能绑定或解绑")
             return self._bili_auth(conn, link, via="bili_token")
 
+        bili_cookie = self._bili_cookie()
+        if bili_cookie:
+            link = conn.execute("SELECT * FROM bili_links WHERE bili_token = ?", (bili_cookie,)).fetchone()
+            if link is not None:
+                if require_site_auth:
+                    raise ApiError(403, "此操作需要使用站点账号登录，B 站令牌不能绑定或解绑")
+                return self._bili_auth(conn, link, via="bili_cookie")
+
         cookie = self._sso_cookie()
         if cookie:
             try:
@@ -854,6 +1273,7 @@ class ToyHubHandler(BaseHTTPRequestHandler):
             "via": auth["via"],
             "owner_key": owner_key,
             "user": auth["user"],
+            "bili": auth.get("bili"),
             "bili_links": owner_links(conn, owner_key),
             "favorites_count": owner_count(conn, "favorites", owner_key),
             "cloud_count": owner_count(conn, "cloud_saves", owner_key),
@@ -890,12 +1310,255 @@ class ToyHubHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-cache")
         if target.suffix.lower() == ".html":
-            self.send_header("Content-Security-Policy", CSP)
+            self.send_header(
+                "Content-Security-Policy",
+                BILI_LOGIN_CSP if target.name == "bili-login.html" else CSP,
+            )
         self._security_headers()
         self.end_headers()
         if not head:
             try:
                 self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                self.close_connection = True
+
+    # ---- web-native Toy runner ------------------------------------------- #
+    def _serve_play_file(self, name: str, head: bool):
+        content_type = PLAY_SHIM_FILES.get(name)
+        target = (WEB_DIR / name).resolve()
+        if content_type is None or target.parent != WEB_DIR or not target.is_file():
+            self._send_plain(404, "Not Found")
+            return
+        try:
+            data = target.read_bytes()
+        except OSError:
+            self._send_plain(404, "Not Found")
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-cache")
+        self._security_headers()
+        self.end_headers()
+        if not head:
+            try:
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                self.close_connection = True
+
+    def _play_html(self, raw: bytes, slug: str, toy_id: str, version: int) -> bytes:
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            text = raw.decode("utf-8", "replace")
+
+        # The official SDK talks to Bilibili's host bridge and would overwrite
+        # our adapter.  Remove it and inject our runtime as early as possible.
+        text = re.sub(
+            r"<script\b[^>]*\bsrc\s*=\s*[\"'][^\"']*toy-sdk\.js[^\"']*[\"'][^>]*>\s*</script>",
+            "",
+            text,
+            flags=re.IGNORECASE,
+        )
+        # The inner page normally lives in Bilibili's outer frame.  If it is
+        # loaded at the top level it redirects itself back to bilibili.com.
+        # Our shell embeds it in a same-origin iframe, but strip the redirect
+        # as well so opening a runner URL directly can never bounce the player
+        # out of our launcher.
+        text = re.sub(
+            r"<script\b[^>]*>\s*if\s*\(\s*window\.self\s*===\s*window\.top\s*\)\s*\{[^<]*?"
+            r"window\.location\.replace\([^)]*\)[^<]*?\}\s*</script>",
+            "",
+            text,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        detail = toy_detail(str(toy_id))
+        user = detail.get("user_info") if isinstance(detail.get("user_info"), dict) else {}
+        meta = {
+            "toyId": str(toy_id),
+            "slug": slug,
+            "version": version,
+            "title": str(detail.get("title") or ""),
+            "authorMid": int(user.get("mid") or 0),
+            "authorName": str(user.get("name") or ""),
+            "authorFace": str(user.get("face") or ""),
+            "url": str(detail.get("url") or ""),
+            "posterUrl": str(detail.get("poster_url") or ""),
+            "category": str(detail.get("category") or ""),
+        }
+        meta_json = json.dumps(meta, ensure_ascii=False).replace("</", "<\\/")
+        boot = (
+            "<script>"
+            "window.__TOY_META__=Object.assign(window.__TOY_META__||{},"
+            + json.dumps({"toy_id": meta["toyId"], "author_mid": meta["authorMid"]}).replace("</", "<\\/")
+            + ");window.__TOY_EXTRA__=Object.assign(window.__TOY_EXTRA__||{},"
+            + json.dumps({"toy_id": meta["toyId"]}).replace("</", "<\\/")
+            + ");window.__TOY_WEB__="
+            + meta_json
+            + ";</script>"
+            + '<script src="./__toyhub/play-shim.js?v={}"></script>'.format(PLAY_SHIM_VERSION)
+        )
+        head_match = re.search(r"<head\b[^>]*>", text, flags=re.IGNORECASE)
+        if head_match:
+            text = text[:head_match.end()] + boot + text[head_match.end():]
+        else:
+            text = boot + text
+        # Ensure a mobile viewport even for older Toy pages.
+        if not re.search(r"<meta\b[^>]*\bname\s*=\s*[\"']viewport[\"']", text, flags=re.IGNORECASE):
+            text = text.replace(
+                "<head>",
+                '<head><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">',
+                1,
+            )
+        return text.encode("utf-8")
+
+    def _play_shell(self, slug: str, toy_id: str, version: int, query: str) -> bytes:
+        detail = toy_detail(str(toy_id))
+        title = str(detail.get("title") or "Toy")
+        src = "./index.html" + (("?" + query) if query else "")
+        document = """<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>{title} · Toy Hub</title>
+<style>
+html,body{{margin:0;padding:0;height:100%;background:#0d0d0f;overflow:hidden}}
+iframe{{display:block;width:100%;height:100%;height:100dvh;border:0;background:#fff}}
+</style></head><body>
+<iframe id="toy-frame" src="{src}"
+ sandbox="allow-scripts allow-same-origin allow-forms allow-downloads allow-popups allow-popups-to-escape-sandbox allow-modals allow-pointer-lock allow-top-navigation-by-user-activation"
+ allow="autoplay; camera; microphone; fullscreen; gyroscope; accelerometer; magnetometer; gamepad; clipboard-read; clipboard-write"
+ referrerpolicy="no-referrer" allowfullscreen></iframe>
+</body></html>""".format(title=html.escape(title), src=html.escape(src, quote=True))
+        return document.encode("utf-8")
+
+    def _serve_play(self, path: str, head: bool = False):
+        decoded = unquote(path)
+        if "\\" in decoded or any(ord(ch) < 32 or ord(ch) == 127 for ch in decoded):
+            self._send_plain(404, "Not Found")
+            return
+        match = PLAY_PATH_RE.match(decoded)
+        if not match:
+            self._send_plain(404, "Not Found")
+            return
+        slug, toy_id, version_text, rest = match.groups()
+        version = int(version_text)
+        if slug in (".", "..") or rest is None:
+            if rest is None:
+                # Relative assets need the trailing slash.
+                self.send_response(308)
+                self.send_header("Location", path + "/")
+                self.send_header("Content-Length", "0")
+                self._security_headers()
+                self.end_headers()
+                return
+            self._send_plain(404, "Not Found")
+            return
+        rel = rest[1:]
+        if rel.startswith("__toyhub/"):
+            self._serve_play_file(rel[len("__toyhub/"):], head)
+            return
+
+        if not rel:
+            shell = self._play_shell(slug, str(toy_id), version, urlsplit(self.path).query)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(shell)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Security-Policy", "default-src 'self'; frame-src 'self'; style-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'self'")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Frame-Options", "SAMEORIGIN")
+            self.end_headers()
+            if not head:
+                try:
+                    self.wfile.write(shell)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    self.close_connection = True
+            return
+
+        segments = rel.split("/")
+        if any(segment in ("", ".", "..") for segment in segments):
+            self._send_plain(404, "Not Found")
+            return
+        upstream_rel = "/toy/{}/{}-v{}/{}".format(
+            quote(slug, safe=""),
+            quote(str(toy_id), safe=""),
+            version,
+            "/".join(quote(segment, safe="") for segment in segments),
+        )
+        query = urlsplit(self.path).query
+        upstream = PLAY_BASE + upstream_rel + (("?" + query) if query else "")
+        request = urllib.request.Request(
+            upstream,
+            headers={
+                "User-Agent": BILI_USER_AGENT,
+                "Referer": "https://www.bilibili.com/",
+                "Accept": "*/*",
+                "Accept-Encoding": "identity",
+            },
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=PLAY_UPSTREAM_TIMEOUT) as response:
+                raw = response.read(PLAY_MAX_BYTES + 1)
+                upstream_type = response.headers.get("Content-Type") or ""
+                upstream_encoding = (response.headers.get("Content-Encoding") or "").strip().lower()
+                upstream_status = response.status
+        except urllib.error.HTTPError as exc:
+            if exc.code in (404, 410):
+                self._send_plain(404, "Toy 资源不存在")
+            else:
+                self._send_plain(502, "Toy 资源暂时无法读取")
+            return
+        except (urllib.error.URLError, TimeoutError, OSError):
+            self._send_plain(502, "无法连接 Toy 资源服务，请稍后再试")
+            return
+        if len(raw) > PLAY_MAX_BYTES:
+            self._send_plain(502, "Toy 资源过大")
+            return
+        if upstream_encoding in ("gzip", "x-gzip"):
+            try:
+                raw = gzip.decompress(raw)
+            except OSError:
+                self._send_plain(502, "Toy 资源解压失败")
+                return
+        elif upstream_encoding == "deflate":
+            try:
+                raw = zlib.decompress(raw)
+            except zlib.error:
+                self._send_plain(502, "Toy 资源解压失败")
+                return
+        elif upstream_encoding and upstream_encoding != "identity":
+            self._send_plain(502, "Toy 资源使用了无法处理的压缩格式")
+            return
+        if len(raw) > PLAY_MAX_BYTES:
+            self._send_plain(502, "Toy 资源过大")
+            return
+        if upstream_status != 200:
+            self._send_plain(502, "Toy 资源服务返回了错误")
+            return
+
+        is_html = segments[-1].lower() in ("index.html", "index.htm") or any(
+            segment.lower().endswith((".html", ".htm")) for segment in segments
+        )
+        if is_html:
+            raw = self._play_html(raw, slug, str(toy_id), version)
+            content_type = "text/html; charset=utf-8"
+        else:
+            content_type = upstream_type or "application/octet-stream"
+
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store" if is_html else "public, max-age=300")
+        if is_html:
+            self.send_header("Content-Security-Policy", PLAY_CSP)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "SAMEORIGIN")
+        self.end_headers()
+        if not head:
+            try:
+                self.wfile.write(raw)
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 self.close_connection = True
 
@@ -947,6 +1610,27 @@ class ToyHubHandler(BaseHTTPRequestHandler):
         if path == "/api/bili/login":
             self._require_method(method, ("POST",))
             return self._api_bili_login()
+        if path == "/api/bili/web/captcha":
+            self._require_method(method, ("GET",))
+            return self._api_bili_web_captcha()
+        if path == "/api/bili/web/login":
+            self._require_method(method, ("POST",))
+            return self._api_bili_web_login()
+        if path == "/api/bili/web/sms/send":
+            self._require_method(method, ("POST",))
+            return self._api_bili_web_sms_send()
+        if path == "/api/bili/web/sms/login":
+            self._require_method(method, ("POST",))
+            return self._api_bili_web_sms_login()
+        if path == "/api/bili/web/qrcode":
+            self._require_method(method, ("GET",))
+            return self._api_bili_web_qr_generate()
+        if path == "/api/bili/web/qrcode/poll":
+            self._require_method(method, ("GET",))
+            return self._api_bili_web_qr_poll()
+        if path == "/api/bili/web/logout":
+            self._require_method(method, ("POST",))
+            return self._api_bili_web_logout()
         if path == "/api/bili/link":
             self._require_method(method, ("POST",))
             return self._api_bili_link()
@@ -985,6 +1669,155 @@ class ToyHubHandler(BaseHTTPRequestHandler):
 
     def _api_support(self):
         self._send_json(200, {"ok": True, **load_support()})
+
+    def _api_bili_web_captcha(self):
+        self._send_json(200, {"ok": True, **bili_web_captcha()})
+
+    def _api_bili_web_logout(self):
+        cookie = "{}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax".format(WEB_BILI_COOKIE)
+        self._send_json(200, {"ok": True}, extra_headers=[("Set-Cookie", cookie)])
+
+    def _complete_web_bili_login(self, bili: dict):
+        """Persist a real Bilibili profile and return (payload, Set-Cookie)."""
+        mid = normalize_mid(bili.get("mid"))
+        uname = required_str(bili, "uname", 80, "B 站昵称")
+        face = optional_str(bili, "face", 2048, "头像")
+        level = normalize_level(bili.get("level"))
+
+        # If a real site account is signed in, bind/merge this Bilibili identity
+        # into it (same rules as the explicit bind endpoint).  Otherwise keep a
+        # standalone Bilibili identity.
+        target_owner = "b:" + mid
+        site_user = None
+        site_cookie = self._sso_cookie()
+        if site_cookie:
+            try:
+                site_user = fetch_sso_user(sso_cookie=site_cookie)
+            except AuthUnavailable:
+                site_user = None
+            if site_user is not None and site_user.get("id") not in (None, ""):
+                target_owner = "u:{}".format(site_user.get("id"))
+
+        with database() as conn:
+            now = now_iso()
+            link = conn.execute("SELECT * FROM bili_links WHERE mid = ?", (mid,)).fetchone()
+            if link is not None:
+                owner = link["owner_key"]
+                token_value = link["bili_token"]
+                created_at = link["created_at"]
+                if target_owner != owner and target_owner.startswith("u:") and is_bili_owner(owner):
+                    merge_owner(conn, owner, target_owner)
+                    owner = target_owner
+                elif target_owner != owner and target_owner.startswith("u:") and not is_bili_owner(owner):
+                    raise ApiError(409, "该 B 站账号已绑定其他站点账号，无法在网页登录时合并")
+                conn.execute(
+                    "UPDATE bili_links SET uname = ?, face = ?, level = ?, updated_at = ? WHERE mid = ?",
+                    (uname, face, level, now, mid),
+                )
+            else:
+                token_value = new_bili_token(conn)
+                owner = target_owner
+                conn.execute(
+                    "INSERT INTO bili_links (mid, uname, face, level, owner_key, bili_token, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (mid, uname, face, level, owner, token_value, now, now),
+                )
+                created_at = now
+            if owner.startswith("u:"):
+                # Cache the site account so a later B-token-only request can
+                # still return the merged display profile.
+                if isinstance(site_user, dict):
+                    cache_email_user(conn, site_user)
+            bili_public = {"mid": mid, "uname": uname, "face": face, "level": level, "created_at": created_at}
+            kind = "bili" if is_bili_owner(owner) else "email"
+
+        cookie = "{}={}; Path=/; Max-Age=15552000; HttpOnly; SameSite=Lax".format(WEB_BILI_COOKIE, token_value)
+        return {
+            "ok": True,
+            "auth_kind": kind,
+            "owner_key": owner,
+            "bili": bili_public,
+        }, cookie
+
+    def _web_phone_fields(self, body: dict):
+        cid_value = body.get("cid", 1)
+        if isinstance(cid_value, bool):
+            raise ApiError(400, "无效的国际冠字码")
+        try:
+            cid = int(cid_value)
+        except (TypeError, ValueError):
+            raise ApiError(400, "无效的国际冠字码")
+        if cid < 1 or cid > 999:
+            raise ApiError(400, "无效的国际冠字码")
+        tel = body.get("tel")
+        if not isinstance(tel, str):
+            raise ApiError(400, "请输入手机号")
+        tel = re.sub(r"[\s-]+", "", tel)
+        if not re.fullmatch(r"[0-9]{4,20}", tel):
+            raise ApiError(400, "手机号格式不正确")
+        return str(cid), tel
+
+    def _api_bili_web_login(self):
+        """Optional Bilibili password login for the web launcher.
+
+        The password is encrypted and submitted to Bilibili's passport in this
+        request; neither the password nor Bilibili's SESSDATA cookie is stored.
+        We keep only the public profile and issue Toy Hub's own session cookie.
+        """
+        body = self._json_body_object()
+        username = required_str(body, "username", 255, "B 站账号")
+        password = body.get("password")
+        if not isinstance(password, str) or not password or len(password) > 255:
+            raise ApiError(400, "请输入 B 站密码")
+        token = required_str(body, "token", 256, "验证码 token")
+        challenge = required_str(body, "challenge", 256, "极验 challenge")
+        validate = required_str(body, "validate", 256, "极验 validate")
+        seccode = required_str(body, "seccode", 300, "极验 seccode")
+        bili = bili_web_login(username, password, token, challenge, validate, seccode)
+        payload, cookie = self._complete_web_bili_login(bili)
+        self._send_json(200, payload, extra_headers=[("Set-Cookie", cookie)])
+
+    def _api_bili_web_sms_send(self):
+        body = self._json_body_object()
+        cid, tel = self._web_phone_fields(body)
+        token = required_str(body, "token", 256, "验证码 token")
+        challenge = required_str(body, "challenge", 256, "极验 challenge")
+        validate = required_str(body, "validate", 256, "极验 validate")
+        seccode = required_str(body, "seccode", 300, "极验 seccode")
+        result = bili_web_sms_send(cid, tel, token, challenge, validate, seccode)
+        self._send_json(200, {"ok": True, "captcha_key": result["captcha_key"]})
+
+    def _api_bili_web_sms_login(self):
+        body = self._json_body_object()
+        cid, tel = self._web_phone_fields(body)
+        code_value = body.get("code")
+        if isinstance(code_value, int) and not isinstance(code_value, bool):
+            code = str(code_value)
+        else:
+            code = required_str(body, "code", 16, "短信验证码")
+        code = code.strip()
+        if not re.fullmatch(r"[0-9]{4,8}", code):
+            raise ApiError(400, "短信验证码格式不正确")
+        captcha_key = required_str(body, "captcha_key", 256, "短信登录 key")
+        bili = bili_web_sms_login(cid, tel, code, captcha_key)
+        payload, cookie = self._complete_web_bili_login(bili)
+        self._send_json(200, payload, extra_headers=[("Set-Cookie", cookie)])
+
+    def _api_bili_web_qr_generate(self):
+        self._send_json(200, {"ok": True, **bili_web_qr_generate()})
+
+    def _api_bili_web_qr_poll(self):
+        query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+        key = (query.get("qrcode_key") or [""])[0].strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{16,128}", key):
+            raise ApiError(400, "无效的二维码 key")
+        result = bili_web_qr_poll(key)
+        if result.get("status") == "success":
+            payload, cookie = self._complete_web_bili_login(result["bili"])
+            payload["status"] = "success"
+            self._send_json(200, payload, extra_headers=[("Set-Cookie", cookie)])
+            return
+        self._send_json(200, {"ok": True, **result})
 
     def _api_toys(self):
         """Public, read-only Toy plaza proxy (keeps Bilibili CORS off the browser)."""
@@ -1195,7 +2028,7 @@ class ToyHubHandler(BaseHTTPRequestHandler):
         with database() as conn:
             auth = self._authenticate(conn)
             rows = conn.execute(
-                "SELECT toy_id, title, url, poster, category, author, created_at "
+                "SELECT toy_id, title, url, poster, category, author, version, created_at "
                 "FROM favorites WHERE owner_key = ? ORDER BY created_at DESC, rowid DESC",
                 (auth["owner_key"],),
             ).fetchall()
@@ -1212,23 +2045,39 @@ class ToyHubHandler(BaseHTTPRequestHandler):
             poster = optional_str(body, "poster", 2048, "poster")
             category = optional_str(body, "category", 80, "category")
             author = optional_str(body, "author", 120, "author")
+            version_value = body.get("version", 0)
+            if isinstance(version_value, bool):
+                raise ApiError(400, "version 必须是非负整数")
+            try:
+                version = int(version_value)
+            except (TypeError, ValueError):
+                raise ApiError(400, "version 必须是非负整数")
+            if version < 0 or version > 2_000_000_000:
+                raise ApiError(400, "version 超出范围")
+            if version == 0:
+                detail = toy_detail(str(toy_id))
+                try:
+                    version = int(detail.get("version") or 0)
+                except (TypeError, ValueError):
+                    version = 0
             now = now_iso()
             conn.execute(
                 """
-                INSERT INTO favorites (owner_key, toy_id, title, url, poster, category, author, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO favorites (owner_key, toy_id, title, url, poster, category, author, version, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(owner_key, toy_id) DO UPDATE SET
                     title = excluded.title,
                     url = excluded.url,
                     poster = excluded.poster,
                     category = excluded.category,
                     author = excluded.author,
+                    version = excluded.version,
                     updated_at = excluded.updated_at
                 """,
-                (owner_key, toy_id, title, url, poster, category, author, now, now),
+                (owner_key, toy_id, title, url, poster, category, author, version, now, now),
             )
             row = conn.execute(
-                "SELECT toy_id, title, url, poster, category, author, created_at "
+                "SELECT toy_id, title, url, poster, category, author, version, created_at "
                 "FROM favorites WHERE owner_key = ? AND toy_id = ?",
                 (owner_key, toy_id),
             ).fetchone()

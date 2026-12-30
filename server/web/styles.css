@@ -1878,3 +1878,4 @@ input:focus {
 .toy-more .btn { min-width: 180px; }
 .fav-card__foot { flex-wrap: wrap; }
 .toys-hint { margin: 10px 0 0; }
+.view-head__actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }

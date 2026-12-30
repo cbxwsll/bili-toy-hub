@@ -32,16 +32,18 @@
 | 站点 SSO 令牌 | chat-app 的 `/api/auth/register` 或 `/api/auth/login` 返回的 `token` | `Authorization: Bearer <token>` | 由 chat-app 决定；每次请求由 Toy Hub 交给 chat-app 校验 |
 | `skylin_sso` Cookie | chat-app 登录 / 注册时设置（HttpOnly，`Domain=.skylin.xin`） | 浏览器自动携带；Toy Hub 提取并转发给 chat-app | 由 chat-app 决定 |
 | `bili_token` | Toy Hub 的 `POST /api/bili/login` / `POST /api/bili/link` | `Authorization: Bearer <bili_token>` 或 `X-Bili-Token: <bili_token>` | 稳定；直到被 `DELETE /api/bili/link/<mid>` 解绑 |
+| `toyhub_bili` Cookie | 网页 B 站登录（`/api/bili/web/login`、`/sms/login`、`/qrcode/poll` 成功） | 浏览器自动携带；Toy Hub 按 `bili_links.bili_token` 识别 | 180 天（HttpOnly；退出 B 站登录会清除） |
 
 解析优先级（命中即停止，均不匹配则 `401`）：
 
 1. `Authorization: Bearer <token>`：先查 Toy Hub 的 `bili_links.bili_token`；不是 B 站令牌则交给 chat-app 校验为站点令牌。
 2. `X-Bili-Token: <token>`：只按 B 站令牌处理。
-3. `Cookie: skylin_sso=<value>`：交给 chat-app 校验。
-4. 无凭证 → `401`。
+3. `Cookie: toyhub_bili=<value>`：按 `bili_links.bili_token` 识别 B 站身份。
+4. `Cookie: skylin_sso=<value>`：交给 chat-app 校验。
+5. 无凭证 → `401`。
 
 - 站点身份校验调用 `GET {TOY_HUB_AUTH_BASE}/api/auth/me`（默认 `http://127.0.0.1:8080`），转发 `Authorization: Bearer` 或 `Cookie: skylin_sso=...`。chat-app 返回 `400/401/403` → Toy Hub `401`；不可达 / 超时 / `5xx` → Toy Hub `503`。
-- Toy Hub 不保存邮箱密码，也没有自己的邮箱会话表。`bili_token` 不能用于绑定 / 解绑。
+- Toy Hub 不保存邮箱密码，也没有自己的邮箱会话表。仅有 `bili_token` / `toyhub_bili` 时不能用于绑定 / 解绑；但如果浏览器同时带有有效 `skylin_sso` Cookie，`require_site_auth` 接口会按站点账户处理（已合并会话可解绑）。
 
 ### owner_key（数据归属）
 
@@ -72,6 +74,25 @@
 | GET | `/api/stats` | `{"ok":true,"users":3,"favorites":4,"cloud_saves":3,"bili_links":2}`；`users` = Toy Hub 见过的站点账户数（缓存）+ `owner_key` 以 `b:` 开头的 B 站链接数 |
 | GET | `/api/support` | `{"ok":true,"webpage":"https://skylin.xin/","project_url":"","bilibili":"https://space.bilibili.com/3493273855330891/","message":"关注、点赞、投币、收藏都只是支持，不是使用条件。"}` |
 | GET | `/api/toys` | 公开 Toy 广场代理（实时读取 B 站）；见下文 |
+| GET | `/api/bili/web/captcha` | 公开：B 站极验参数 `{ok, gt, challenge, token, type}` |
+| POST | `/api/bili/web/sms/send` | 公开：发送 B 站登录短信（极验）；返回 `captcha_key` |
+| POST | `/api/bili/web/sms/login` | 公开：短信验证码登录；见 3.4 |
+| POST | `/api/bili/web/login` | 公开：B 站密码 + 极验登录；见 3.4 |
+| GET | `/api/bili/web/qrcode` | 公开：生成 B 站登录二维码 `{ok, url, qrcode_key}` |
+| GET | `/api/bili/web/qrcode/poll?qrcode_key=...` | 公开：查询扫码状态；成功时设置登录 Cookie；见 3.4 |
+| POST | `/api/bili/web/logout` | 清除 `toyhub_bili` Cookie |
+
+### 网页运行器路由（非 `/api`）
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/play/<slug>/<toy_id>-v<version>/` | 网页启动器外壳：同源 iframe 承载 `/index.html`，并带 iframe sandbox。 |
+| GET | `/play/<slug>/<toy_id>-v<version>/index.html` | 代理 Bilibili Toy 内页；移除官方 SDK / 顶层跳回脚本，注入 `play-shim.js` 与 `window.__TOY_WEB__`。 |
+| GET | `/play/<slug>/<toy_id>-v<version>/assets/...` | 代理 Toy 资源（可解压上游 gzip）；不会转发用户 Cookie。 |
+| GET | `/play/<slug>/<toy_id>-v<version>/__toyhub/play-shim.js` | Toy Hub 网页适配层（`window.toy`、支持判定改写、账号存储、齿轮、收藏 / 云存档同步、B 站登录弹窗）。 |
+
+- 上游由 `TOY_HUB_PLAY_BASE` 控制（默认 `https://www.bilibilitoy.com`），Toy 元数据由 `TOY_HUB_BILI_BASE` 的 `/x/toy/detail` 读取。
+- `/api/toys` 的每个 item 新增 `slug` 和 `play_path`（如 `play/SBTI/8339161393152-v1/`）。
 
 - `support.json` 每次请求时读取（路径可用 `TOY_HUB_SUPPORT` 覆盖）；缺失 / 损坏 / 缺字段按字段回退默认值。`project_url` 默认为空字符串（占位字段，由部署方在 `support.json` 中填写真实仓库地址）。
 - 服务端不检查任何关注 / 点赞 / 投币 / 充电状态；支持信息仅用于展示。
@@ -111,7 +132,9 @@
       "author_mid": 282585016,
       "author_face": "https://i1.hdslb.com/bfs/face/3c811ff4ff9bb0156efb827c8e9e917045c104b0.jpg",
       "play_count": 13666442,
-      "version": 185
+      "version": 185,
+      "slug": "3avpeuj9fIhdehr3",
+      "play_path": "play/3avpeuj9fIhdehr3/44557568041984-v185/"
     }
   ],
   "fetched_at": "2026-12-30T05:11:10Z"
@@ -120,7 +143,7 @@
 
 - `recommend`（每日推荐）的 `total` 为 `0`（上游没有总数），`has_more` 表示还可以继续翻页；`weekly`（每周精选）额外返回 `edition_no`。
 - 上游基址默认 `https://api.bilibili.com`，可用 `TOY_HUB_BILI_BASE` 覆盖（测试 / 镜像）；上游不可达、HTTP 错误或 `code != 0` → `502 {"ok":false,"error":"…"}`；参数错误 → `400`。
-- 数据每次请求实时读取；网页未登录进入即可浏览 Toy 广场，登录仅用于收藏、云存档和账户。
+- 数据每次请求实时读取；网页未登录进入即可浏览 Toy 广场并进入网页启动器，登录仅用于真实 B 站资料、收藏、云存档和账户。
 
 ---
 
@@ -200,6 +223,8 @@
 
 要点：`auth_kind` 是**解析到的身份类型**（`email` = 已归属站点账户，包括合并后的 B 站令牌；`bili` = 独立 B 站身份）；`via` 表示本次实际使用的凭证。`owner_key` 决定数据归属。合并后的 B 站令牌的 `user` 来自 Toy Hub 的 `email_users` 缓存（绑定时写入）。
 
+除上述字段外，响应还包含 `bili`：当前凭证对应的 B 站公开资料（`mid/uname/face/level/created_at`）。仅站点账号、尚未关联 B 站时为 `null`；`via` 可能为 `bili_cookie`（网页 B 站登录 Cookie）。
+
 ---
 
 ## 3. B 站身份接口
@@ -265,7 +290,89 @@
 
 - 只能解绑当前站点账户自己的关联；`mid` 不在任何关联中 → 幂等 `{ok:true}`；属于另一个站点账户 → `409`。
 - 解绑立即吊销该 `mid` 的 `bili_token`（之后用该令牌 → `401`）；站点账户的其余 B 站关联与收藏 / 云存档数据不受影响。
-- B 站令牌（无论是否合并）调用 → `403`。
+- 仅有 B 站令牌（没有站点账户 Cookie / SSO 令牌）调用 → `403`；已合并的浏览器会话同时带有有效 `skylin_sso` 时按站点身份处理。
+
+### 3.4 网页 B 站登录（验证码 / 密码 / 二维码，公开）
+
+`GET /api/bili/web/captcha` 成功：
+
+```json
+{ "ok": true, "gt": "ac597a...", "challenge": "...", "token": "...", "type": "geetest" }
+```
+
+前端使用 `gt/challenge` 初始化极验。验证码与密码方式都需要带着极验结果提交；二维码方式不需要极验。
+
+#### 验证码登录（页面默认）
+
+1. 发送短信：`POST /api/bili/web/sms/send`
+
+```json
+{
+  "cid": 1,
+  "tel": "13800138000",
+  "token": "captcha token",
+  "challenge": "geetest challenge",
+  "validate": "geetest validate",
+  "seccode": "geetest seccode|jordan"
+}
+```
+
+成功 `200`：`{"ok":true,"captcha_key":"..."}`。`cid` 是 B 站国家 / 地区列表中的 id（中国大陆为 1，香港为 5，澳门为 2，台湾为 3，日本为 10，韩国为 12，新加坡为 11，英国为 14，美国为 4，加拿大为 9）；`tel` 为 4–20 位数字。短信验证码有效期与发送间隔由 B 站决定。
+
+2. 登录：`POST /api/bili/web/sms/login`
+
+```json
+{ "cid": 1, "tel": "13800138000", "code": "123456", "captcha_key": "..." }
+```
+
+成功返回与下方密码登录相同的 `auth_kind / owner_key / bili` 结构，并设置 Cookie。
+
+#### 密码登录
+
+`POST /api/bili/web/login`
+
+```json
+{
+  "username": "手机号或邮箱",
+  "password": "B 站密码（只在请求中传输）",
+  "token": "captcha token",
+  "challenge": "geetest challenge",
+  "validate": "geetest validate",
+  "seccode": "geetest seccode|jordan"
+}
+```
+
+服务端用 B 站 `passport` 的 RSA 公钥加密 `hash + password` 后提交；密码不落库。成功：
+
+```json
+{
+  "ok": true,
+  "auth_kind": "bili",
+  "owner_key": "b:777001",
+  "bili": { "mid": "777001", "uname": "WebBili", "face": "https://...", "level": 4, "created_at": "2026-12-30T10:00:00Z" }
+}
+```
+
+#### 二维码登录
+
+1. `GET /api/bili/web/qrcode` → `{ok, url, qrcode_key}`；前端把 `url` 渲染为二维码。
+2. 轮询 `GET /api/bili/web/qrcode/poll?qrcode_key=<key>`：
+
+```json
+{ "ok": true, "status": "pending" }       // 未扫码
+{ "ok": true, "status": "scanned" }       // 已扫码，待手机确认
+{ "ok": true, "status": "expired" }       // 已失效
+{ "ok": true, "status": "success", "auth_kind": "bili", "owner_key": "b:777001", "bili": { ... } }
+```
+
+只有 `success` 才设置登录 Cookie；二维码有效期由 B 站决定（通常约 180 秒）。
+
+#### 三种方式共用
+
+- 响应同时设置 `Set-Cookie: toyhub_bili=<bili_token>; Path=/; Max-Age=15552000; HttpOnly; SameSite=Lax`。响应体不包含密码、`SESSDATA`、短信验证码或令牌明文。
+- 若请求同时带有有效 `skylin_sso` Cookie，会自动合并到该站点账号；否则创建 / 复用独立 B 站身份（`b:<mid>`）。该 `mid` 已属于其他站点账号时返回 `409`，不会切换会话。
+- 错误：`400` 参数 / 手机号 / 验证码格式错误；`401` 账号 / 密码 / 验证码 / 二维码 key 错误；`403` B 站要求手机号或安全校验；`409` B 站账号已属于其他站点账号；`429` 短信发送过于频繁；`502` B 站上游失败。
+- `POST /api/bili/web/logout` → `{ok:true}` 并清除 `toyhub_bili` Cookie。
 
 ---
 
@@ -279,22 +386,22 @@
 {
   "ok": true,
   "items": [
-    { "toy_id": "toy-002", "title": "第二款", "url": "https://example.com/toy2", "poster": "", "category": "", "author": "作者二", "created_at": "2026-12-29T15:10:00Z" },
-    { "toy_id": "toy-001", "title": "合成大西瓜 v2", "url": "https://www.bilibili.com/toy/watermelon", "poster": "", "category": "", "author": "", "created_at": "2026-12-29T15:08:00Z" }
+    { "toy_id": "toy-002", "title": "第二款", "url": "https://example.com/toy2", "poster": "", "category": "", "author": "作者二", "version": 0, "created_at": "2026-12-29T15:10:00Z" },
+    { "toy_id": "toy-001", "title": "合成大西瓜 v2", "url": "https://www.bilibili.com/toy/watermelon", "poster": "", "category": "", "author": "", "version": 12, "created_at": "2026-12-29T15:08:00Z" }
   ]
 }
 ```
 
-排序 `created_at DESC, rowid DESC`。`poster/category/author` 缺省为空字符串。
+排序 `created_at DESC, rowid DESC`。`poster/category/author` 缺省为空字符串；`version` 是 Toy 版本号（0 表示未知 / 由旧数据迁移）。
 
 ### `PUT /api/favorites/<toy_id>`
 
-请求：`{ "title": "合成大西瓜", "url": "https://...", "poster": "https://...", "category": "休闲", "author": "测试作者" }`
+请求：`{ "title": "合成大西瓜", "url": "https://...", "poster": "https://...", "category": "休闲", "author": "测试作者", "version": 12 }`
 
-- `title` 必填非空 ≤300；`url` 必填非空 ≤2048；`poster` ≤2048；`category` ≤80；`author` ≤120；均为字符串。
+- `title` 必填非空 ≤300；`url` 必填非空 ≤2048；`poster` ≤2048；`category` ≤80；`author` ≤120；均为字符串。`version` 可选非负整数；为 0 / 省略时服务端会尝试从 B 站 Toy detail 补全。
 - upsert：覆盖字段，`created_at` 保留首次值。
 
-成功 `200`：`{ "ok": true, "item": { "toy_id": "...", "title": "...", "url": "...", "poster": "...", "category": "...", "author": "...", "created_at": "..." } }`（`item` 与列表项字段一致，无 `updated_at`）。
+成功 `200`：`{ "ok": true, "item": { "toy_id": "...", "title": "...", "url": "...", "poster": "...", "category": "...", "author": "...", "version": 12, "created_at": "..." } }`（`item` 与列表项字段一致，无 `updated_at`）。
 
 ### `DELETE /api/favorites/<toy_id>`
 
@@ -345,12 +452,14 @@
 | 204 | 仅 `OPTIONS` 预检 |
 | 400 | 参数不合法、JSON 非法、缺少必填字段 |
 | 401 | 未认证、凭证无效 / 过期 / 解绑 / 吊销、令牌错误 |
-| 403 | 使用 B 站令牌调用 `/api/bili/link` 或 `DELETE /api/bili/link/<mid>` |
-| 404 | 接口不存在、云存档不存在、静态文件不存在；Toy Hub 的 `/api/auth/register|login|logout` |
+| 403 | 仅有 B 站令牌时调用 `/api/bili/link` 或 `DELETE /api/bili/link/<mid>`；B 站网页登录触发手机号 / 安全校验 |
+| 404 | 接口不存在、云存档不存在、静态文件 / Toy 资源 / `/play` 路径不存在；Toy Hub 的 `/api/auth/register|login|logout` |
 | 405 | 路径存在但方法不允许 |
 | 409 | `mid` 已属于另一个站点账户；解绑别人的 `mid` |
 | 413 | 云存档超过 1 MiB 或请求体超过 2 MiB |
+| 429 | B 站短信发送过于频繁 / 验证码已发送 |
 | 500 | 未预期错误（固定文案“服务器内部错误”） |
+| 502 | B 站 Toy / passport 上游不可用、返回错误或资源无法读取 |
 | 503 | 站点账户中心（chat-app）不可达 / 超时 / 异常；此时需要 SSO 校验的请求无法完成，但有效的 B 站令牌仍可用 |
 
 ---
@@ -365,6 +474,14 @@
 6. **解绑**：`DELETE {toyhub}/api/bili/link/<mid>` 必须使用站点 SSO 令牌；成功后旧 `bili_token` 立即失效。要重新使用该 B 站身份，再调 `/api/bili/login`（得到新的独立身份和令牌）。
 7. **登出**：启动器丢弃本地令牌即可；站点 SSO 登出请调用 `POST {site}/api/auth/logout`（清 Cookie / 失效站点会话）。Toy Hub 没有 `/api/auth/logout`。
 8. 令牌保管：`bili_token` 与站点 SSO 令牌都等同于登录凭据；不要写入日志或明文同步到不可信位置。Toy Hub 不提供刷新令牌，站点会话有效期由 chat-app 决定。
+
+### 网页启动器流程
+
+1. `GET /api/toys` 取 Toy（含 `play_path`），在浏览器打开 `{toyhub_base}/{play_path}`。
+2. `/play/.../index.html` 注入的网页适配层会调用 `GET {toyhub_base}/api/auth/me`；有 `bili` 就是真实 B 站资料，没有则以游客继续（支持判定改写照常生效）。
+3. 网页 B 站登录：页面默认走短信验证码（`GET /api/bili/web/captcha` → 极验 → `POST /api/bili/web/sms/send` → `POST /api/bili/web/sms/login`），也可切换密码（`POST /api/bili/web/login`）或二维码（`GET /api/bili/web/qrcode` + 轮询 `/qrcode/poll`）；成功后浏览器保存 `toyhub_bili` HttpOnly Cookie，随后刷新页面即可。
+4. `/api/favorites`、`PUT /api/favorites/<toy_id>`、`/api/cloud/<toy_id>` 均可用会话 Cookie 调用；`toyhub_bili` 与站点 Cookie 同时存在且账号已合并时，请求按站点账户处理。
+5. 默认短信验证码不需要扫码，也可切换二维码；如果 B 站返回风控 / 手机号验证，页面显示错误并允许继续以游客游玩。
 
 ### 示例（curl）
 

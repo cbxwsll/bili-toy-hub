@@ -24,6 +24,8 @@ Exits with code 0 only if every check passes.
 from __future__ import annotations
 
 import http.cookiejar
+import base64
+import gzip
 import json
 import os
 import secrets
@@ -232,6 +234,13 @@ class FakeBiliToy:
         )
         self.thread.start()
 
+    RSA_PUBLIC_KEY = """-----BEGIN PUBLIC KEY-----
+MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDjb4V7EidX/ym28t2ybo0U6t0n
+6p4ej8VjqKHg100va6jkNbNTrLQqMCQCAYtXMXXp2Fwkk6WR+12N9zknLjf+C9sx
+/+l48mjUU8RqahiFD1XT/u2e0m2EN029OhCgkHx3Fc/KlFSIbak93EH/XlYis0w+
+Xl69GV6klzgxW6d2xQIDAQAB
+-----END PUBLIC KEY-----"""
+
     @staticmethod
     def _make_items():
         categories = ["GAME", "TOOL", "INTERACTIVE_PLAY", "GUIDE", "COLLECTION", "TEST", "OTHER"]
@@ -274,11 +283,22 @@ class FakeBiliToy:
             def log_message(self, *args):
                 pass
 
-            def _send(self, status, payload):
+            def _send(self, status, payload, extra_headers=None):
                 body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
+                for key, value in extra_headers or []:
+                    self.send_header(key, value)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _send_raw(self, status, body, content_type, extra_headers=None):
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                for key, value in extra_headers or []:
+                    self.send_header(key, value)
                 self.end_headers()
                 self.wfile.write(body)
 
@@ -369,6 +389,203 @@ class FakeBiliToy:
                         },
                     )
 
+                if parsed.path == "/x/toy/detail":
+                    toy_id = first("id", "")
+                    for item in app.items:
+                        if str(item.get("id")) == toy_id:
+                            return self._send(200, {"code": 0, "message": "0", "data": item})
+                    return self._send(404, {"code": -404, "message": "toy not found"})
+
+                if parsed.path == "/x/passport-login/captcha":
+                    return self._send(
+                        200,
+                        {
+                            "code": 0,
+                            "message": "0",
+                            "data": {
+                                "type": "geetest",
+                                "token": "fake-captcha-token",
+                                "geetest": {"gt": "fake-gt", "challenge": "fake-challenge"},
+                            },
+                        },
+                    )
+
+                if parsed.path == "/x/passport-login/web/key":
+                    return self._send(
+                        200,
+                        {
+                            "code": 0,
+                            "message": "0",
+                            "data": {"hash": "0123456789abcdef", "key": app.RSA_PUBLIC_KEY},
+                        },
+                    )
+
+                if parsed.path == "/x/web-interface/nav":
+                    cookie_header = self.headers.get("Cookie", "")
+                    if "SESSDATA=web-sess" not in cookie_header:
+                        return self._send(200, {"code": 0, "message": "0", "data": {"isLogin": False}})
+                    return self._send(
+                        200,
+                        {
+                            "code": 0,
+                            "message": "0",
+                            "data": {
+                                "isLogin": True,
+                                "mid": "777001",
+                                "uname": "WebBili",
+                                "face": "https://i0.hdslb.com/bfs/face/web.jpg",
+                                "level_info": {"current_level": 4},
+                            },
+                        },
+                    )
+
+                if parsed.path == "/x/passport-login/web/qrcode/generate":
+                    return self._send(
+                        200,
+                        {
+                            "code": 0,
+                            "message": "0",
+                            "data": {
+                                "url": "https://passport.bilibili.com/h5-app/passport/login/scan?qrcode_key=pendingkey0000000000000000000000",
+                                "qrcode_key": "pendingkey0000000000000000000000",
+                            },
+                        },
+                    )
+
+                if parsed.path == "/x/passport-login/web/qrcode/poll":
+                    key = first("qrcode_key", "")
+                    if key.startswith("success"):
+                        return self._send(
+                            200,
+                            {
+                                "code": 0,
+                                "message": "0",
+                                "data": {
+                                    "url": "https://passport.biligame.com/crossDomain?...",
+                                    "refresh_token": "fake",
+                                    "timestamp": 1,
+                                    "code": 0,
+                                    "message": "",
+                                },
+                            },
+                            extra_headers=[
+                                ("Set-Cookie", "SESSDATA=web-sess; Path=/; HttpOnly"),
+                                ("Set-Cookie", "bili_jct=web-jct; Path=/"),
+                                ("Set-Cookie", "DedeUserID=777001; Path=/"),
+                            ],
+                        )
+                    if key.startswith("scanned"):
+                        return self._send(200, {"code": 0, "message": "0", "data": {"code": 86090, "message": "二维码已扫码未确认"}})
+                    if key.startswith("expired"):
+                        return self._send(200, {"code": 0, "message": "0", "data": {"code": 86038, "message": "二维码已失效"}})
+                    return self._send(200, {"code": 0, "message": "0", "data": {"code": 86101, "message": "未扫码"}})
+
+                if parsed.path.startswith("/toy/"):
+                    if parsed.path.endswith("/index.html"):
+                        inner = (
+                            '<!doctype html><html><head>'
+                            '<script src="//s1.hdslb.com/bfs/seed/toy/app/sdk/toy-sdk.js"></script>'
+                            '<script>if(window.self===window.top){window.location.replace("https://www.bilibili.com/toy/test1/71000000000000-v1/index.html");}</script>'
+                            '</head><body><div id="app">FAKE_TOY</div>'
+                            '<script type="module" src="./assets/app.js"></script></body></html>'
+                        )
+                        return self._send_raw(200, inner.encode("utf-8"), "text/html; charset=utf-8")
+                    if parsed.path.endswith("/assets/app.js"):
+                        body = gzip.compress(b"window.__fakeToyLoaded = true;")
+                        return self._send_raw(
+                            200,
+                            body,
+                            "application/javascript; charset=utf-8",
+                            [("Content-Encoding", "gzip")],
+                        )
+                    if parsed.path.endswith("/assets/style.css"):
+                        return self._send_raw(200, b"body{color:#111}", "text/css; charset=utf-8")
+                    return self._send(404, {"code": -404, "message": "asset not found"})
+
+                return self._send(404, {"code": -404, "message": "not found"})
+
+            def do_POST(self):
+                parsed = urllib.parse.urlparse(self.path)
+                raw_length = self.headers.get("Content-Length") or "0"
+                try:
+                    length = int(raw_length)
+                except ValueError:
+                    length = 0
+                raw = self.rfile.read(length) if length > 0 else b""
+                with app.lock:
+                    app.requests.append(self.path)
+                if parsed.path == "/x/passport-login/web/login":
+                    form = urllib.parse.parse_qs(raw.decode("utf-8", "replace"), keep_blank_values=True)
+
+                    def field(name):
+                        values = form.get(name)
+                        return values[0] if values else ""
+
+                    if field("validate") == "bad":
+                        return self._send(200, {"code": -105, "message": "验证码错误", "data": None})
+                    if field("username") == "blocked@example.com":
+                        return self._send(
+                            200,
+                            {
+                                "code": 0,
+                                "message": "0",
+                                "data": {"status": 2, "message": "本次登录环境存在风险", "url": "", "refresh_token": "", "timestamp": 0},
+                            },
+                        )
+                    try:
+                        cipher = base64.b64decode(field("password"))
+                        cipher_ok = len(cipher) == 128 and field("password") != "not-a-real-password"
+                    except (ValueError, TypeError):
+                        cipher_ok = False
+                    if not cipher_ok:
+                        return self._send(200, {"code": 86000, "message": "RSA解密失败", "data": None})
+                    return self._send(
+                        200,
+                        {
+                            "code": 0,
+                            "message": "0",
+                            "data": {"status": 0, "message": "", "url": "", "refresh_token": "fake", "timestamp": 1},
+                        },
+                        extra_headers=[
+                            ("Set-Cookie", "SESSDATA=web-sess; Path=/; HttpOnly"),
+                            ("Set-Cookie", "bili_jct=web-jct; Path=/"),
+                            ("Set-Cookie", "DedeUserID=777001; Path=/"),
+                        ],
+                    )
+                if parsed.path == "/x/passport-login/web/sms/send":
+                    form = urllib.parse.parse_qs(raw.decode("utf-8", "replace"), keep_blank_values=True)
+
+                    def sms_field(name):
+                        values = form.get(name)
+                        return values[0] if values else ""
+
+                    if sms_field("tel") == "1002":
+                        return self._send(200, {"code": 1002, "message": "手机号格式错误", "data": None})
+                    if sms_field("validate") == "bad":
+                        return self._send(200, {"code": 2406, "message": "极验失败", "data": None})
+                    if not sms_field("token") or not sms_field("challenge"):
+                        return self._send(200, {"code": -400, "message": "参数错误", "data": None})
+                    return self._send(200, {"code": 0, "message": "0", "data": {"captcha_key": "fake-sms-key"}})
+                if parsed.path == "/x/passport-login/web/login/sms":
+                    form = urllib.parse.parse_qs(raw.decode("utf-8", "replace"), keep_blank_values=True)
+
+                    def sms_field(name):
+                        values = form.get(name)
+                        return values[0] if values else ""
+
+                    if sms_field("code") != "123456":
+                        return self._send(200, {"code": 1006, "message": "请输入正确的短信验证码", "data": None})
+                    if sms_field("captcha_key") != "fake-sms-key":
+                        return self._send(200, {"code": 1007, "message": "短信验证码已过期", "data": None})
+                    return self._send(
+                        200,
+                        {"code": 0, "message": "0", "data": {"is_new": False, "status": 0, "url": "https://www.bilibili.com"}},
+                        extra_headers=[
+                            ("Set-Cookie", "SESSDATA=web-sess; Path=/; HttpOnly"),
+                            ("Set-Cookie", "bili_jct=web-jct; Path=/"),
+                            ("Set-Cookie", "DedeUserID=777001; Path=/"),
+                        ],
+                    )
                 return self._send(404, {"code": -404, "message": "not found"})
 
         return Handler
@@ -481,6 +698,8 @@ def main():
             "TOY_HUB_SUPPORT": str(support_path),
             "TOY_HUB_AUTH_BASE": fake.base,
             "TOY_HUB_BILI_BASE": bili.base,
+            "TOY_HUB_PLAY_BASE": bili.base,
+            "TOY_HUB_PASSPORT_BASE": bili.base,
             "PYTHONIOENCODING": "utf-8",
             "PYTHONUTF8": "1",
         }
@@ -534,6 +753,40 @@ def main():
         tester.check("GET /styles.css -> 200 CSS", status == 200 and "text/css" in (headers.get("Content-Type") or ""), str(status))
         status, headers, _, js = call("GET", "/app.js")
         tester.check("GET /app.js -> 200 JS", status == 200 and "javascript" in (headers.get("Content-Type") or ""), str(status))
+        status, login_headers, _, login_html = call("GET", "/bili-login.html")
+        tester.check(
+            "web Bilibili login page is served with a Geetest-compatible CSP",
+            status == 200 and "B 站登录 / 绑定" in login_html
+            and "script-src 'self' 'unsafe-inline' 'unsafe-eval' https:" in (login_headers.get("Content-Security-Policy") or "")
+            and "frame-ancestors 'none'" in (login_headers.get("Content-Security-Policy") or "")
+            and 'src="bili-login.js"' in login_html,
+            str(status),
+        )
+        tester.check(
+            "web login defaults to SMS code and offers password + QR tabs",
+            'data-method="sms"' in login_html and "验证码登录" in login_html
+            and "密码登录" in login_html and "二维码登录" in login_html
+            and 'id="smsForm"' in login_html and 'id="passwordForm"' in login_html
+            and 'id="qrPanel"' in login_html,
+            "expected three login methods",
+        )
+        status, login_js_headers, _, login_js = call("GET", "/bili-login.js")
+        tester.check(
+            "web Bilibili login script uses the password API and keeps no password",
+            status == 200 and "javascript" in (login_js_headers.get("Content-Type") or "")
+            and "api/bili/web/login" in login_js and "api/bili/web/captcha" in login_js
+            and "api/bili/web/sms/send" in login_js and "api/bili/web/sms/login" in login_js
+            and "api/bili/web/qrcode" in login_js
+            and "passwordInput.value = ''" in login_js,
+            str(status),
+        )
+        status, qr_headers, _, qr_js = call("GET", "/qrcode.min.js")
+        tester.check(
+            "vendored QR renderer is served locally",
+            status == 200 and "javascript" in (qr_headers.get("Content-Type") or "")
+            and "QRCode" in qr_js and "toCanvas" in qr_js,
+            str(status),
+        )
         tester.check("app.js uses same-origin credentials", "credentials: 'same-origin'" in js)
         tester.check(
             "app.js calls Toy Hub APIs with relative URLs (fetch(apiUrl(...)))",
@@ -556,11 +809,12 @@ def main():
             "expected public Toy 广场 markup",
         )
         tester.check(
-            "app.js wires the Toy 广场 proxy, launcher protocol and browser fallback",
+            "app.js wires the Toy 广场 proxy and the web runner (no launcher protocol)",
             "/api/toys" in js and "function loadToys" in js and "function toyCardHtml" in js
-            and "data-toy-mode" in html and "bilitoy://open?url=" in js
-            and "启动器启动" in js and "B 站打开" in js,
-            "expected Toy 广场 loader + launcher protocol + browser fallback",
+            and "data-toy-mode" in html and "function toyPlayHref" in js
+            and "进入游戏" in js and "B 站打开" in js and "bilitoy://" not in js
+            and "启动器启动" not in js and 'href="bili-login.html"' in html,
+            "expected Toy 广场 loader + web runner links + login/bind entry",
         )
         status, _, _, _ = call("GET", "/does-not-exist.txt")
         tester.check("unknown static path -> 404", status == 404, str(status))
@@ -1131,6 +1385,236 @@ def main():
             "toy plaza has CORS and no-store",
             headers.get("Access-Control-Allow-Origin") == "*" and headers.get("Cache-Control") == "no-store",
         )
+        tester.check(
+            "toy plaza exposes web-runner play_path",
+            items[0].get("slug") == "test1" and items[0].get("play_path") == "play/test1/71000000000000-v1/",
+            str(items[:1]),
+        )
+
+        # ------------------------------------------------------------------ #
+        tester.section("9b. web Toy runner (proxied inner page + adapter)")
+        play_root = "/play/test1/71000000000000-v1/"
+        status, headers, _, shell = call("GET", play_root)
+        tester.check(
+            "GET /play/.../ serves the same-origin Toy shell",
+            status == 200 and "<iframe" in shell and './index.html' in shell
+            and 'sandbox="' in shell and "allow-same-origin" in shell
+            and "frame-src 'self'" in (headers.get("Content-Security-Policy") or ""),
+            "{} {}".format(status, shell[:180]),
+        )
+        status, headers, _, inner = call("GET", play_root + "index.html")
+        tester.check(
+            "inner Toy page is served with the web adapter and no official SDK",
+            status == 200 and "play-shim.js" in inner and "window.__TOY_WEB__" in inner
+            and "FAKE_TOY" in inner and "toy-sdk.js" not in inner
+            and "window.location.replace" not in inner
+            and "script-src 'self' 'unsafe-inline'" in (headers.get("Content-Security-Policy") or ""),
+            "{} {}".format(status, inner[:240]),
+        )
+        status, headers, _, asset = call("GET", play_root + "assets/app.js")
+        tester.check(
+            "proxy decompresses upstream gzip assets",
+            status == 200 and "__fakeToyLoaded" in asset
+            and (headers.get("Content-Encoding") or "") == "",
+            "{} {} enc={}".format(status, asset[:80], headers.get("Content-Encoding")),
+        )
+        status, headers, _, shim = call("GET", play_root + "__toyhub/play-shim.js?v=1")
+        tester.check(
+            "web adapter is served from the proxied path",
+            status == 200 and "window.toy" in shim and "getAuthorRelation" in shim
+            and "B 站未登录" in shim and "static.geetest.com" in shim,
+            "{} {}".format(status, shim[:120]),
+        )
+        status, _, _, _ = call("GET", play_root + "%2e%2e/%2e%2e/secret")
+        tester.check("play proxy rejects path traversal", status == 404, str(status))
+        status, _, _, _ = call("GET", play_root + "assets/missing.js")
+        tester.check("missing Toy asset -> 404", status == 404, str(status))
+
+        # ------------------------------------------------------------------ #
+        tester.section("9c. web Bilibili password login (fake passport)")
+        status, _, cap, _ = call("GET", "/api/bili/web/captcha")
+        tester.check(
+            "GET /api/bili/web/captcha returns Geetest params",
+            status == 200 and cap.get("ok") is True and cap.get("gt") == "fake-gt"
+            and cap.get("challenge") == "fake-challenge" and cap.get("token") == "fake-captcha-token",
+            str(cap)[:200],
+        )
+        bad_login = {
+            "username": "fakeuser",
+            "password": "not-a-real-password",
+            "token": "fake-captcha-token",
+            "challenge": "fake-challenge",
+            "validate": "bad",
+            "seccode": "bad|jordan",
+        }
+        status, _, payload, _ = call("POST", "/api/bili/web/login", bad_login)
+        tester.check(
+            "bad Geetest result -> 401 and a readable error",
+            status == 401 and payload.get("ok") is False and "验证码" in payload.get("error", ""),
+            "{} {}".format(status, str(payload)[:160]),
+        )
+
+        bili_jar = http.cookiejar.CookieJar()
+        bili_client = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(bili_jar))
+        good_login = dict(bad_login)
+        good_login["validate"] = "good"
+        good_login["seccode"] = "good|jordan"
+        status, headers, payload, text = call("POST", "/api/bili/web/login", good_login, opener=bili_client)
+        set_cookie = headers.get("Set-Cookie") or ""
+        tester.check(
+            "valid web Bilibili login -> 200 + Toy Hub HttpOnly session cookie",
+            status == 200 and payload.get("ok") is True and payload.get("auth_kind") == "bili"
+            and payload.get("owner_key") == "b:777001" and payload.get("bili", {}).get("uname") == "WebBili"
+            and "toyhub_bili=" in set_cookie and "HttpOnly" in set_cookie and "Max-Age=15552000" in set_cookie,
+            "{} {}".format(status, str(payload)[:260]),
+        )
+        tester.check(
+            "web login response never exposes password or Bilibili SESSDATA",
+            "not-a-real-password" not in text and "web-sess" not in text and "SESSDATA" not in text,
+            text[:200],
+        )
+        rows = db_query("SELECT * FROM bili_links WHERE mid = '777001'")
+        tester.check(
+            "server stores only the public Bilibili profile, not password/cookies",
+            len(rows) == 1 and rows[0]["uname"] == "WebBili" and "not-a-real-password" not in json.dumps(rows[0])
+            and "SESSDATA" not in json.dumps(rows[0]),
+            str(rows)[:300],
+        )
+        status, _, me, _ = call("GET", "/api/auth/me", opener=bili_client)
+        tester.check(
+            "Toy Hub session cookie authenticates as the Bilibili identity",
+            status == 200 and me.get("auth_kind") == "bili" and me.get("owner_key") == "b:777001"
+            and me.get("via") == "bili_cookie" and me.get("bili", {}).get("mid") == "777001"
+            and me.get("user", {}).get("uname") == "WebBili",
+            "{} {}".format(status, str(me)[:300]),
+        )
+        status, _, payload, _ = call("POST", "/api/bili/web/login", {
+            **good_login,
+            "username": "blocked@example.com",
+        })
+        tester.check(
+            "Bilibili risk-control status=2 -> 403 with a clear message",
+            status == 403 and "手机号" in payload.get("error", ""),
+            "{} {}".format(status, str(payload)[:160]),
+        )
+        status, _, payload, _ = call("POST", "/api/bili/web/logout", opener=bili_client)
+        status2, _, _, _ = call("GET", "/api/auth/me", opener=bili_client)
+        tester.check(
+            "POST /api/bili/web/logout clears the Bilibili web session",
+            status == 200 and status2 == 401, "{} {}".format(status, status2),
+        )
+
+        site_jar = http.cookiejar.CookieJar()
+        site_client = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(site_jar))
+        status, _, gamma, _ = call(
+            "POST", "/api/auth/register",
+            {"email": "gamma@example.com", "nickname": "Gamma", "password": "secret789"},
+            base=fake.base,
+        )
+        tester.check("fake chat-app can register gamma", status == 200 and gamma.get("token"), str(status))
+        call(
+            "POST", "/api/auth/login",
+            {"email": "gamma@example.com", "password": "secret789"},
+            base=fake.base, opener=site_client,
+        )
+        status, _, payload, _ = call("POST", "/api/bili/web/login", good_login, opener=site_client)
+        status2, _, me, _ = call("GET", "/api/auth/me", opener=site_client)
+        tester.check(
+            "web Bilibili login while a site account is signed in merges automatically",
+            status == 200 and payload.get("auth_kind") == "email" and payload.get("owner_key") == "u:{}".format(gamma["user"]["id"])
+            and status2 == 200 and me.get("auth_kind") == "email" and me.get("via") == "bili_cookie"
+            and me.get("owner_key") == "u:{}".format(gamma["user"]["id"])
+            and me.get("bili", {}).get("mid") == "777001",
+            "{} {} / {} {}".format(status, str(payload)[:180], status2, str(me)[:180]),
+        )
+        status, headers, payload, _ = call("POST", "/api/bili/web/login", good_login, opener=cookie_client)
+        tester.check(
+            "web Bilibili login for a mid owned by another site account -> 409 without switching session",
+            status == 409 and "toyhub_bili=" not in (headers.get("Set-Cookie") or "")
+            and payload.get("ok") is False,
+            "{} {}".format(status, str(payload)[:200]),
+        )
+        status, _, _, _ = call("DELETE", "/api/bili/link/777001", opener=site_client)
+        tester.check(
+            "a merged browser session can unbind using its site cookie",
+            status == 200, str(status),
+        )
+
+        # ------------------------------------------------------------------ #
+        tester.section("9d. web Bilibili SMS + QR login (fake passport)")
+        sms_send = {
+            "cid": 1,
+            "tel": "13800138000",
+            "token": "fake-captcha-token",
+            "challenge": "fake-challenge",
+            "validate": "good",
+            "seccode": "good|jordan",
+        }
+        status, _, payload, _ = call("POST", "/api/bili/web/sms/send", sms_send)
+        tester.check(
+            "SMS send returns a Bilibili captcha_key",
+            status == 200 and payload.get("ok") is True and payload.get("captcha_key") == "fake-sms-key",
+            "{} {}".format(status, str(payload)[:160]),
+        )
+        status, _, payload, _ = call("POST", "/api/bili/web/sms/send", {**sms_send, "tel": "1002"})
+        tester.check(
+            "SMS invalid phone -> 400",
+            status == 400 and payload.get("ok") is False,
+            "{} {}".format(status, str(payload)[:160]),
+        )
+        sms_jar = http.cookiejar.CookieJar()
+        sms_client = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(sms_jar))
+        sms_body = {"cid": 1, "tel": "13800138000", "code": "123456", "captcha_key": "fake-sms-key"}
+        status, _, payload, _ = call("POST", "/api/bili/web/sms/login", {**sms_body, "code": "000000"}, opener=sms_client)
+        tester.check(
+            "SMS wrong code -> 401",
+            status == 401 and "验证码" in payload.get("error", ""),
+            "{} {}".format(status, str(payload)[:160]),
+        )
+        status, headers, payload, _ = call("POST", "/api/bili/web/sms/login", sms_body, opener=sms_client)
+        tester.check(
+            "SMS login -> 200 + HttpOnly Toy Hub session",
+            status == 200 and payload.get("auth_kind") == "bili" and payload.get("owner_key") == "b:777001"
+            and payload.get("bili", {}).get("uname") == "WebBili"
+            and "toyhub_bili=" in (headers.get("Set-Cookie") or ""),
+            "{} {}".format(status, str(payload)[:200]),
+        )
+        status, _, me, _ = call("GET", "/api/auth/me", opener=sms_client)
+        tester.check("SMS login session resolves to the Bilibili identity", status == 200 and me.get("owner_key") == "b:777001", str(status))
+        call("POST", "/api/bili/web/logout", opener=sms_client)
+
+        status, _, qr, _ = call("GET", "/api/bili/web/qrcode")
+        tester.check(
+            "QR generate returns url + qrcode_key",
+            status == 200 and qr.get("ok") is True and qr.get("qrcode_key")
+            and qr.get("url", "").startswith("https://passport.bilibili.com/"),
+            "{} {}".format(status, str(qr)[:160]),
+        )
+        status, _, payload, _ = call("GET", "/api/bili/web/qrcode/poll?qrcode_key=" + qr["qrcode_key"])
+        tester.check(
+            "QR poll pending state",
+            status == 200 and payload.get("ok") is True and payload.get("status") == "pending",
+            "{} {}".format(status, str(payload)[:120]),
+        )
+        status, _, payload, _ = call("GET", "/api/bili/web/qrcode/poll?qrcode_key=scannedkey0000000000000000000000")
+        tester.check("QR poll scanned state", status == 200 and payload.get("status") == "scanned", str(payload)[:100])
+        status, _, payload, _ = call("GET", "/api/bili/web/qrcode/poll?qrcode_key=expiredkey0000000000000000000000")
+        tester.check("QR poll expired state", status == 200 and payload.get("status") == "expired", str(payload)[:100])
+        status, _, payload, _ = call("GET", "/api/bili/web/qrcode/poll?qrcode_key=short")
+        tester.check("QR invalid key -> 400", status == 400, str(status))
+        qr_jar = http.cookiejar.CookieJar()
+        qr_client = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(qr_jar))
+        status, headers, payload, _ = call(
+            "GET", "/api/bili/web/qrcode/poll?qrcode_key=successkey0000000000000000000000", opener=qr_client
+        )
+        tester.check(
+            "QR poll success -> 200 + session cookie",
+            status == 200 and payload.get("status") == "success" and payload.get("auth_kind") == "bili"
+            and "toyhub_bili=" in (headers.get("Set-Cookie") or ""),
+            "{} {}".format(status, str(payload)[:200]),
+        )
+        status, _, me, _ = call("GET", "/api/auth/me", opener=qr_client)
+        tester.check("QR login session resolves to the Bilibili identity", status == 200 and me.get("owner_key") == "b:777001", str(status))
 
         # ------------------------------------------------------------------ #
         tester.section("10. site account centre unavailable")
