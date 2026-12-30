@@ -48,13 +48,14 @@
 
 - `launcher/tests/test-inject.cjs`：27 项全部通过（真实账号数据 / 权限弹窗 / 关注三连充电开关 / 混合开关 / 云存档原方法）。
 - `launcher`：`dotnet build -c Release` 通过（仅 WindowsBase 版本警告）。
-- `server/smoke_test.py`：170 passed, 0 failed（追加真实构建号解析、登录限制作品回退、外壳加载提示、gzip 资源、B 站短信 / 密码 / 二维码登录、会话合并、账户绑定入口等）。
+- `server/smoke_test.py`：171 passed, 0 failed（追加真实构建号解析、登录限制作品回退、外壳加载提示、gzip 透传、B 站短信 / 密码 / 二维码登录、会话合并、账户绑定入口等）。
 - 网页端用 headless 浏览器通过 Caddy 风格前缀验证过注册 / 退出 / 登录 / 收藏 / 云存档 / 支持页 / 前缀资源（服务端版本 2.0.0 交付说明记录）。
 - 公开部署已验证：`https://skylin.xin/project/toy-hub/` 返回 200，`/project/toy-hub` 308 到尾斜杠，`/api/health` 与 `/api/support` 正常，页面包含首次免责声明（`firstRunModal`）、GitHub 图标和页脚免责声明；站点 `/api/auth/me` 仍由 chat-app 处理（401）。
 - Toy Hub 首次访问免责声明与 GitHub 图标已加入服务端网页；启动器首次免责声明、GitHub 图标、Hub 面板与云存档按钮已接入。
 - 网页首屏已改为公开 Toy 广场：未登录进入即显示实时列表，支持分页、分类、搜索、每日推荐与每周精选，点击直达 B 站作品；登录只影响收藏 / 云存档 / 账户。
 - 网页主按钮已改为「进入游戏」，由网页启动器承载：`/play/<slug>/<id>-v<version>/` 外壳 + 同源 iframe 代理 Toy 内页，服务端移除官方宿主 SDK、注入 `play-shim.js`，不再依赖 `bilitoy://` 或 Windows 启动器。
 - 运行器不再把公开 `version` 当内页构建号：会读取 B 站 Toy 外壳中的 iframe 定位真实内页；登录 / 水印限制作品回退公开非版本化入口，并在齿轮面板标注「兼容模式」；没有公开入口则显示说明页和「在 B 站打开」。
+- Toy 资源代理会向 B 站请求 gzip，并在浏览器支持时直接透传压缩字节；HTML 仍解压后注入适配层再按需压缩。资源缓存从 300 秒延长到 86400 秒，避免首次进入时因未压缩大资源拖慢加载、触发作品自身的首屏超时。
 - 网页适配层提供 `window.toy` 的存储、作者、支持判定改写、齿轮、收藏 / 云存档同步；网页 B 站登录默认短信验证码，可切换密码 / 二维码，Toy Hub 以 HttpOnly Cookie 保留 180 天；密码、验证码与 B 站 SESSDATA 不落库。
 - 移动端：外壳有加载提示；网页启动器在窄屏只保留齿轮按钮，登录 / 返回入口收进齿轮面板，并加安全区适配，避免顶部一整排按钮遮挡作品。
 - 网页站内新增 `bili-login.html` / `bili-login.js` 和 Toy 广场的「B 站账号 / 绑定」入口；B 站独立登录时可在账户页登录站点账号并自动合并。

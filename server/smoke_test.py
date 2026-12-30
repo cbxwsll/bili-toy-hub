@@ -1446,6 +1446,20 @@ def main():
             and (headers.get("Content-Encoding") or "") == "",
             "{} {} enc={}".format(status, asset[:80], headers.get("Content-Encoding")),
         )
+        gzip_request = urllib.request.Request(
+            BASE + play_root + "assets/app.js",
+            headers={"Accept-Encoding": "gzip"},
+            method="GET",
+        )
+        with urllib.request.urlopen(gzip_request, timeout=25) as response:
+            gzip_encoding = response.headers.get("Content-Encoding") or ""
+            gzip_raw = response.read()
+        tester.check(
+            "proxy passes upstream gzip through to gzip-capable clients",
+            gzip_encoding == "gzip"
+            and "__fakeToyLoaded" in gzip.decompress(gzip_raw).decode("utf-8", "replace"),
+            "enc={} bytes={}".format(gzip_encoding, len(gzip_raw)),
+        )
         status, headers, _, shim = call("GET", play_root + "__toyhub/play-shim.js?v=1")
         tester.check(
             "web adapter is served from the proxied path",

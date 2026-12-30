@@ -1684,7 +1684,7 @@ code{{font-size:12px;color:rgba(20,18,16,.55)}}
                 "User-Agent": BILI_USER_AGENT,
                 "Referer": "https://www.bilibili.com/",
                 "Accept": "*/*",
-                "Accept-Encoding": "identity",
+                "Accept-Encoding": "gzip",
             },
         )
         try:
@@ -1708,7 +1708,16 @@ code{{font-size:12px;color:rgba(20,18,16,.55)}}
         if len(raw) > PLAY_MAX_BYTES:
             self._send_plain(502, "Toy 资源过大")
             return
-        if upstream_encoding in ("gzip", "x-gzip"):
+        client_accepts_gzip = "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+        pass_through_gzip = (
+            not is_html_request
+            and client_accepts_gzip
+            and upstream_encoding in ("gzip", "x-gzip")
+        )
+        content_encoding = "gzip" if pass_through_gzip else ""
+        if pass_through_gzip:
+            pass  # keep Bilibili's compressed bytes; re-compressing would waste CPU
+        elif upstream_encoding in ("gzip", "x-gzip"):
             try:
                 raw = gzip.decompress(raw)
             except OSError:
@@ -1740,10 +1749,22 @@ code{{font-size:12px;color:rgba(20,18,16,.55)}}
         else:
             content_type = upstream_type or "application/octet-stream"
 
+        compressible = is_html or content_type.lower().startswith(
+            ("text/", "application/javascript", "application/json", "image/svg+xml")
+        )
+        if not content_encoding and compressible and len(raw) >= 512 and client_accepts_gzip:
+            compressed = gzip.compress(raw, compresslevel=6)
+            if len(compressed) < len(raw):
+                raw = compressed
+                content_encoding = "gzip"
+
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(raw)))
-        self.send_header("Cache-Control", "no-store" if is_html else "public, max-age=300")
+        self.send_header("Cache-Control", "no-store" if is_html else "public, max-age=86400")
+        if content_encoding:
+            self.send_header("Content-Encoding", content_encoding)
+        self.send_header("Vary", "Accept-Encoding")
         if is_html:
             self.send_header("Content-Security-Policy", PLAY_CSP)
         self.send_header("X-Content-Type-Options", "nosniff")

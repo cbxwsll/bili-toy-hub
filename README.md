@@ -225,7 +225,7 @@ cd server
 python smoke_test.py
 ```
 
-当前 `server/smoke_test.py` 为 **170 passed, 0 failed**，覆盖 Toy 广场代理、真实内页构建号解析、兼容入口回退、外壳加载提示、B 站验证码 / 密码 / 二维码登录、会话合并、账号绑定 / 解绑等。
+当前 `server/smoke_test.py` 为 **171 passed, 0 failed**，覆盖 Toy 广场代理、真实内页构建号解析、兼容入口回退、外壳加载提示、gzip 透传、B 站验证码 / 密码 / 二维码登录、会话合并、账号绑定 / 解绑等。
 
 ## 致谢
 
