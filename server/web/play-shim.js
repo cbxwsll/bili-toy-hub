@@ -1426,11 +1426,13 @@
         ui.accountChip.title = '真实 B 站资料 · Lv.' + (bili.level || 0);
         ui.accountChip.classList.add('is-on');
         ui.loginBtn.hidden = true;
+        ui.panelLoginLink.textContent = '切换 / 退出 B 站账号';
       } else {
         ui.accountChip.textContent = 'B 站未登录';
         ui.accountChip.title = '游客可直接游玩；登录后作品可读取真实 B 站资料';
         ui.accountChip.classList.remove('is-on');
         ui.loginBtn.hidden = false;
+        ui.panelLoginLink.textContent = '登录 / 绑定 B 站';
       }
       loadFavoriteState();
       return me;
@@ -1531,6 +1533,9 @@
       '.panel__head{display:flex;justify-content:space-between;align-items:baseline;gap:10px;border-bottom:1px solid rgba(20,18,16,.14);padding-bottom:9px;margin-bottom:8px}',
       '.panel__head b{font-size:14px;letter-spacing:.02em}',
       '.panel__head span{font-size:11px;opacity:.6}',
+      '.panel__links{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 8px}',
+      '.panel__link{border:1px solid rgba(20,18,16,.22);background:rgba(255,253,244,.7);color:#141210;border-radius:8px;padding:7px 9px;font:12px/1.2 inherit;text-decoration:none;cursor:pointer}',
+      '.panel__link:hover{background:#fffdf4}',
       '.toggle{display:flex;gap:10px;align-items:flex-start;justify-content:space-between;padding:8px 0;border-bottom:1px dashed rgba(20,18,16,.12);cursor:pointer}',
       '.toggle__text{display:flex;flex-direction:column;gap:2px}',
       '.toggle__text b{font-weight:650}',
@@ -1564,7 +1569,7 @@
       '.note{margin:12px 0 0;font-size:11px;line-height:1.6;opacity:.62}',
       '.toast{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);pointer-events:none;background:rgba(20,18,16,.92);color:#f7f2df;border-radius:999px;padding:9px 14px;font-size:12px;box-shadow:0 10px 30px rgba(0,0,0,.25)}',
       '.toast[hidden]{display:none}',
-      '@media(max-width:560px){.bar{top:6px;right:7px;gap:4px;font-size:12px}.bar button,.bar a{padding:5px 8px}.panel{top:44px;right:7px}.card{padding:18px}.toast{bottom:14px}}',
+      '@media(max-width:640px){.bar{top:calc(6px + env(safe-area-inset-top));right:calc(7px + env(safe-area-inset-right));gap:4px;font-size:12px}.bar button,.bar a{padding:5px 8px}.bar .back,.bar .account,.bar #loginBtn{display:none}.panel{top:calc(44px + env(safe-area-inset-top));right:calc(7px + env(safe-area-inset-right));max-height:calc(100vh - 60px - env(safe-area-inset-top) - env(safe-area-inset-bottom))}.card{padding:18px}.toast{bottom:calc(14px + env(safe-area-inset-bottom))}}',
       '</style>',
       '<div class="bar">',
       '<a class="back" id="backLink">← 广场</a>',
@@ -1574,6 +1579,10 @@
       '</div>',
       '<div class="panel" id="settingsPanel" hidden>',
       '<div class="panel__head"><b>网页启动器</b><span>支持判定改写</span></div>',
+      '<div class="panel__links">',
+      '<a class="panel__link" id="panelLoginLink" href="#">登录 / 绑定 B 站</a>',
+      '<a class="panel__link" id="panelBackLink" href="./">返回 Toy 广场</a>',
+      '</div>',
       toggleHtml,
       '<div class="panel__actions">',
       '<button type="button" class="panel__btn" id="favBtn">收藏到 Toy Hub</button>',
@@ -1625,12 +1634,20 @@
       favBtn: shadow.getElementById('favBtn'),
       cloudUpBtn: shadow.getElementById('cloudUpBtn'),
       cloudDownBtn: shadow.getElementById('cloudDownBtn'),
-      compatNote: shadow.getElementById('compatNote')
+      compatNote: shadow.getElementById('compatNote'),
+      panelLoginLink: shadow.getElementById('panelLoginLink'),
+      panelBackLink: shadow.getElementById('panelBackLink')
     };
 
     ui.backLink.href = siteBase ? siteBase + '/' : '/';
     ui.backLink.target = '_top';
     ui.backLink.title = '返回 Toy 广场';
+    ui.panelBackLink.href = siteBase ? siteBase + '/' : '/';
+    ui.panelBackLink.target = '_top';
+    ui.panelLoginLink.addEventListener('click', function (event) {
+      event.preventDefault();
+      openLogin();
+    });
     ui.accountChip.addEventListener('click', function () {
       if (!meState || !meState.bili) {
         openLogin();

@@ -1426,6 +1426,7 @@ def main():
             "GET /play/.../ serves the same-origin Toy shell",
             status == 200 and "<iframe" in shell and './index.html' in shell
             and 'sandbox="' in shell and "allow-same-origin" in shell
+            and "toy-loading" in shell and "play-shell.js" in shell
             and "frame-src 'self'" in (headers.get("Content-Security-Policy") or ""),
             "{} {}".format(status, shell[:180]),
         )
@@ -1451,6 +1452,12 @@ def main():
             status == 200 and "window.toy" in shim and "getAuthorRelation" in shim
             and "B 站未登录" in shim and "static.geetest.com" in shim,
             "{} {}".format(status, shim[:120]),
+        )
+        status, _, _, shell_js = call("GET", play_root + "__toyhub/play-shell.js")
+        tester.check(
+            "shell loading fallback script is served and clears the overlay",
+            status == 200 and "toy-loading" in shell_js and "addEventListener('load'" in shell_js,
+            "{} {}".format(status, shell_js[:120]),
         )
         status, _, _, _ = call("GET", play_root + "%2e%2e/%2e%2e/secret")
         tester.check("play proxy rejects path traversal", status == 404, str(status))

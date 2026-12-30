@@ -151,6 +151,7 @@ PLAY_PATH_RE = re.compile(
 )
 PLAY_SHIM_FILES = {
     "play-shim.js": "text/javascript; charset=utf-8",
+    "play-shell.js": "text/javascript; charset=utf-8",
 }
 
 
@@ -1535,12 +1536,25 @@ class ToyHubHandler(BaseHTTPRequestHandler):
 <title>{title} · Toy Hub</title>
 <style>
 html,body{{margin:0;padding:0;height:100%;background:#0d0d0f;overflow:hidden}}
-iframe{{display:block;width:100%;height:100%;height:100dvh;border:0;background:#fff}}
+iframe{{position:relative;z-index:1;display:block;width:100%;height:100%;height:100dvh;border:0;background:transparent}}
+.loading{{position:fixed;z-index:0;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;
+gap:12px;color:#f3eed9;background:#0d0d0f;font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif}}
+.loading[hidden]{{display:none}}
+.loading__ring{{width:34px;height:34px;border-radius:50%;border:2px solid rgba(243,238,217,.22);
+border-top-color:#f3eed9;animation:spin .9s linear infinite}}
+.loading__hint{{min-height:18px;color:rgba(243,238,217,.62);font-size:12px}}
+@keyframes spin{{to{{transform:rotate(360deg)}}}}
 </style></head><body>
+<div class="loading" id="toy-loading" role="status" aria-live="polite">
+<span class="loading__ring" aria-hidden="true"></span>
+<span>正在载入 Toy…</span>
+<span class="loading__hint" id="toy-loading-hint"></span>
+</div>
 <iframe id="toy-frame" src="{src}"
  sandbox="allow-scripts allow-same-origin allow-forms allow-downloads allow-popups allow-popups-to-escape-sandbox allow-modals allow-pointer-lock allow-top-navigation-by-user-activation"
  allow="autoplay; camera; microphone; fullscreen; gyroscope; accelerometer; magnetometer; gamepad; clipboard-read; clipboard-write"
  referrerpolicy="no-referrer" allowfullscreen></iframe>
+<script src="./__toyhub/play-shell.js"></script>
 </body></html>""".format(title=html.escape(title), src=html.escape(src, quote=True))
         return document.encode("utf-8")
 
