@@ -91,7 +91,8 @@
 | GET | `/play/<slug>/<toy_id>-v<version>/assets/...` | 代理 Toy 资源（可解压上游 gzip）；不会转发用户 Cookie。 |
 | GET | `/play/<slug>/<toy_id>-v<version>/__toyhub/play-shim.js` | Toy Hub 网页适配层（`window.toy`、支持判定改写、账号存储、齿轮、收藏 / 云存档同步、B 站登录弹窗）。 |
 
-- 上游由 `TOY_HUB_PLAY_BASE` 控制（默认 `https://www.bilibilitoy.com`），Toy 元数据由 `TOY_HUB_BILI_BASE` 的 `/x/toy/detail` 读取。
+- 服务端会读取 `https://www.bilibili.com/toy/<slug>/index.html` 外壳，以其中 iframe 的真实构建号定位内页（公开 `version` 字段经常与内页构建号不同）；`TOY_HUB_WEB_BASE` 可覆盖外壳基址，`TOY_HUB_PLAY_BASE` 可覆盖内页 / 资源基址（默认 `https://www.bilibilitoy.com`）。Toy 元数据由 `TOY_HUB_BILI_BASE` 的 `/x/toy/detail` 读取。
+- 对登录 / 水印限制的作品：若 `<TOY_HUB_PLAY_BASE>/toy/<slug>/index.html` 存在公开入口，则以兼容模式使用并在 `window.__TOY_WEB__.source=unversioned` 标记；否则显示说明页，提供「在 B 站打开」链接，而不是返回坏掉的 iframe。
 - `/api/toys` 的每个 item 新增 `slug` 和 `play_path`（如 `play/SBTI/8339161393152-v1/`）。
 
 - `support.json` 每次请求时读取（路径可用 `TOY_HUB_SUPPORT` 覆盖）；缺失 / 损坏 / 缺字段按字段回退默认值。`project_url` 默认为空字符串（占位字段，由部署方在 `support.json` 中填写真实仓库地址）。

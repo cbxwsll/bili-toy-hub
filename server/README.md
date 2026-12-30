@@ -40,6 +40,7 @@ python server.py
 | `TOY_HUB_AUTH_BASE` | `http://127.0.0.1:8080` | 站点统一账户中心（chat-app）基址；Toy Hub 通过 `<该地址>/api/auth/me` 校验邮箱身份 |
 | `TOY_HUB_BILI_BASE` | `https://api.bilibili.com` | 可选：Toy 广场代理访问的 B 站公开接口基址；测试 / 镜像时覆盖 |
 | `TOY_HUB_PLAY_BASE` | `https://www.bilibilitoy.com` | 可选：Toy 内页 / 资源代理上游基址；测试 / 镜像时覆盖 |
+| `TOY_HUB_WEB_BASE` | `https://www.bilibili.com` | 可选：读取 Toy 外壳页以解析真实内页构建号的基址；测试 / 镜像时覆盖 |
 | `TOY_HUB_PASSPORT_BASE` | `https://passport.bilibili.com` | 可选：B 站网页登录（极验 / RSA 密码）上游基址；测试 / 镜像时覆盖 |
 
 ### 数据路径
@@ -314,6 +315,7 @@ Cookie: skylin_sso=<cookie value>       # 请求只带 skylin_sso Cookie 时
 - `/bili-login.html`：网页 B 站登录 / 绑定页面，默认短信验证码，也可切换密码或二维码；短信 / 密码方式含极验验证码。
 - `/play/<slug>/<id>-v<version>/`：网页启动器外壳（同源 iframe 承载 Toy 内页）；右上角有账号 / 登录 / 齿轮。
 - `/play/.../index.html`：服务端代理的 Toy 内页，注入网页适配层；右上角齿轮可逐项开关支持判定，设置面板内有收藏与云存档同步按钮。
+- 网页运行器会先读 B 站 Toy 外壳，按其中 iframe 的真实构建号取内页；公开 `version` 与内页构建号不一致时也不会 404。登录 / 水印限制的作品会尝试公开的非版本化入口，并在兼容模式下运行；没有公开入口则显示说明页与「在 B 站打开」。
 
 未登录时显示公开 Toy 广场，也可进入站点账号登录 / 注册卡片，带“无需邮箱验证码；这是自托管个人服务”的提示。注册表单字段为邮箱、昵称（可选）、密码；昵称留空时由邮箱前缀生成（≤20 字符）。顶栏有品牌、连接状态点、昵称与登录 / 退出按钮。收藏与云存档可由网页启动器或 Windows 启动器写入；网页端提供查看、打开 / 下载与移除。
 
@@ -364,7 +366,7 @@ $env:TOY_HUB_TEST_PORT = "8790"; python smoke_test.py
 
 `smoke_test.py` 只用标准库：在测试进程内启动**假的站点账户中心**（实现 chat-app 的 `/api/auth/register|login|logout|me` 契约）和**假的 B 站 Toy 广场上游**（`/x/toy/plaza/*`），再用当前 Python 启动 `server.py`（测试端口默认 `8789`、临时数据目录、临时 `support.json`、`TOY_HUB_AUTH_BASE` / `TOY_HUB_BILI_BASE` 指向假上游），然后用 `urllib` 跑完整流程，最后停止服务并清理临时目录。失败时返回非零退出码并打印服务端日志尾部。
 
-覆盖内容（最近一次：**165 项全部通过**）：
+覆盖内容（最近一次：**169 项全部通过**）：
 
 1. `/api/health`、静态资源、相对资源路径、`apiUrl`/`siteAuthUrl` 用法、CORS 预检、路径穿越；Toy Hub 不再提供 `/api/auth/register|login|logout`。
 2. 假账户中心注册 / 重复邮箱 `409`；Toy Hub `/api/auth/me` 对 SSO Bearer、`skylin_sso` Cookie 的校验；无效 / 被吊销令牌返回 `401`。
@@ -375,7 +377,7 @@ $env:TOY_HUB_TEST_PORT = "8790"; python smoke_test.py
 7. 解绑：吊销被移除的 `bili_token`、其余关联与数据保留、幂等、别人的 `mid` → `409`、解绑后再 `/api/bili/login` 得到新的独立身份且不继承数据。
 8. 支持配置热读取（`webpage/project_url/bilibili/message`）与坏 JSON 回退、公开统计与数据库一致、错误格式、密码哈希不泄露。
 9. Toy 广场公开代理：默认分页、分类过滤、搜索、推荐、每周、数据归一化、CORS/no-store、上游传参、上游失败 `502`、非法分类 / 模式 / 空关键词 `400`；不需要登录。
-9b. 网页 Toy 运行器：`/play/...` 外壳、同源 iframe、内页代理、官方 SDK 移除、适配层注入、CSP、gzip 资源解压、路径穿越与缺失资源 `404`。
+9b. 网页 Toy 运行器：`/play/...` 外壳、同源 iframe、从外壳解析真实内页构建号、内页代理、官方 SDK 移除、适配层注入、CSP、gzip 资源解压、登录限制作品的公开入口回退、不可用说明页、路径穿越与缺失资源 `404`。
 9c. 网页 B 站密码登录：极验参数、密码 RSA 加密提交、错误验证码 `401`、风控 `403`、HttpOnly 会话 Cookie、Toy Hub 登录态、退出清理、与站点账号自动合并、合并后可解绑。
 9d. 网页 B 站短信 / 二维码登录：短信发送、错误手机号、错误验证码、短信登录会话、二维码生成、未扫 / 已扫 / 失效 / 成功四态、二维码会话。
 10. 假账户中心停机后：SSO 请求返回 `503`；已合并 / 独立 B 站令牌仍可用（不依赖 chat-app）；此时绑定返回 `503`。
@@ -403,10 +405,11 @@ $env:TOY_HUB_TEST_PORT = "8790"; python smoke_test.py
 ## 9. 已知限制
 
 - 网页登录 / 注册 / 登出依赖同一站点源下的 chat-app `/api/auth/*`；本机单独运行 Toy Hub（`:8788`）时这些路径不可用。API 仍可直接带令牌调用，测试使用 `smoke_test.py` 的假账户中心。
-- `/api/bili/login` 的 B 站身份仍为“启动器断言”；网页 `/api/bili/web/login` 则会向 B 站实际校验一次账号密码。网页端不提供 `getIdentityToken` 等服务端身份令牌，部分依赖该能力的 Toy 可能无法完整运行。
+- `/api/bili/login` 的 B 站身份仍为“启动器断言”；网页 `/api/bili/web/*` 则会向 B 站实际完成一次短信 / 密码 / 二维码登录校验。网页端不提供 `getIdentityToken` 等服务端身份令牌，部分依赖该能力的 Toy 可能无法完整运行。
+- 部分 Toy 被 B 站登录 / 水印限制；有公开非版本化入口时以兼容模式运行（`window.__TOY_WEB__.source=unversioned`），否则显示「在 B 站打开」说明页。
 - 一个 `mid` 同时只能属于一个身份；解绑后的重新登录会得到新的独立身份（不继承已合并的数据）。
 - 合并后，`bili_token` 返回的站点账户昵称 / 邮箱来自 `email_users` 缓存；若该站点账户长期未访问 Toy Hub 且缓存为空（正常绑定路径总会写入），邮箱 / 昵称可能为空。
-- 网页端不提供收藏 / 云存档的新增或编辑（由启动器通过 API 写入；API 本身支持 PUT）。
+- 网页启动器已提供收藏与云存档同步按钮；Windows 启动器仍可继续通过同一 API 写入。
 - 单进程 SQLite（WAL）+ 线程服务器，适合个人 / 小规模使用；不支持 chunked 请求体。
 - 没有找回密码、修改邮箱 / 昵称的 Toy Hub 页面（由站点账户中心负责）；没有刷新令牌机制，SSO 会话有效期由 chat-app 决定。
 - 首次访问免责声明弹窗与右上角 GitHub 图标已实现；免责声明文案在 `web/index.html` 与 `web/first-run.js` 中。

@@ -1537,6 +1537,7 @@
       '.toggle__text small{opacity:.62;font-size:11px}',
       '.toggle input{margin-top:2px;accent-color:#141210}',
       '.panel__note{margin:10px 0 0;font-size:11px;line-height:1.55;opacity:.68}',
+      '.panel__note--warn{color:#8a3a22;opacity:.95}',
       '.panel__actions{display:flex;gap:6px;flex-wrap:wrap;margin:10px 0 0}',
       '.panel__btn{border:1px solid rgba(20,18,16,.22);background:rgba(255,253,244,.7);color:#141210;border-radius:8px;padding:7px 9px;font:12px/1.2 inherit;cursor:pointer}',
       '.panel__btn:hover{background:#fffdf4}',
@@ -1580,6 +1581,7 @@
       '<button type="button" class="panel__btn" id="cloudDownBtn">恢复 Toy Hub 云存档</button>',
       '</div>',
       '<p class="panel__note">只改写本机前端读取到的关注 / 点赞 / 投币 / 收藏 / 充电判定，不修改 B 站服务器状态。没有关注、三连或充电也能正常使用。云存档与排行榜默认保存在本机浏览器；登录后可手动上传或恢复 Toy Hub 云存档。</p>',
+      '<p class="panel__note panel__note--warn" id="compatNote" hidden>该作品在 B 站要求登录（或未提供版本化内页），网页启动器使用了公开入口（兼容模式）。</p>',
       '</div>',
       '<div class="login" id="loginModal" hidden>',
       '<div class="card">',
@@ -1622,7 +1624,8 @@
       toast: shadow.getElementById('toast'),
       favBtn: shadow.getElementById('favBtn'),
       cloudUpBtn: shadow.getElementById('cloudUpBtn'),
-      cloudDownBtn: shadow.getElementById('cloudDownBtn')
+      cloudDownBtn: shadow.getElementById('cloudDownBtn'),
+      compatNote: shadow.getElementById('compatNote')
     };
 
     ui.backLink.href = siteBase ? siteBase + '/' : '/';
@@ -1662,6 +1665,9 @@
       closeSettings();
     });
     syncSettingsUi();
+    if (META.source === 'unversioned' && ui.compatNote) {
+      ui.compatNote.hidden = false;
+    }
     refreshAccountUi();
   }
 

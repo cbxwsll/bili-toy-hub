@@ -313,6 +313,22 @@ Xl69GV6klzgxW6d2xQIDAQAB
                 with app.lock:
                     app.requests.append(self.path)
 
+                if parsed.path.startswith("/outer/toy/"):
+                    slug = parsed.path[len("/outer/toy/"):].split("/", 1)[0]
+                    if slug == "test1":
+                        outer = (
+                            '<!doctype html><html><head><title>outer</title></head><body>'
+                            '<iframe src="{}/toy/test1/71000000000000-v77/index.html"></iframe>'
+                            '</body></html>'
+                        ).format(app.base)
+                        return self._send_raw(200, outer.encode("utf-8"), "text/html; charset=utf-8")
+                    gate = (
+                        '<!doctype html><html><head></head><body>'
+                        '<script>window.__TOY_LOGIN_GATE__={v:1,reason:"watermark"};</script>'
+                        '</body></html>'
+                    )
+                    return self._send_raw(200, gate.encode("utf-8"), "text/html; charset=utf-8")
+
                 if parsed.path == "/x/toy/plaza/category":
                     category = first("category", "ALL").upper()
                     try:
@@ -481,7 +497,17 @@ Xl69GV6klzgxW6d2xQIDAQAB
                     return self._send(200, {"code": 0, "message": "0", "data": {"code": 86101, "message": "未扫码"}})
 
                 if parsed.path.startswith("/toy/"):
-                    if parsed.path.endswith("/index.html"):
+                    if parsed.path == "/toy/gated/index.html":
+                        inner = (
+                            '<!doctype html><html><head>'
+                            '<script src="//s1.hdslb.com/bfs/seed/toy/app/sdk/toy-sdk.js"></script>'
+                            '</head><body><div id="app">FAKE_GATED</div>'
+                            '<script src="./game.js"></script></body></html>'
+                        )
+                        return self._send_raw(200, inner.encode("utf-8"), "text/html; charset=utf-8")
+                    if parsed.path == "/toy/gated/game.js":
+                        return self._send_raw(200, b"window.__fakeGatedGame = true;", "application/javascript; charset=utf-8")
+                    if parsed.path == "/toy/test1/71000000000000-v77/index.html":
                         inner = (
                             '<!doctype html><html><head>'
                             '<script src="//s1.hdslb.com/bfs/seed/toy/app/sdk/toy-sdk.js"></script>'
@@ -490,7 +516,7 @@ Xl69GV6klzgxW6d2xQIDAQAB
                             '<script type="module" src="./assets/app.js"></script></body></html>'
                         )
                         return self._send_raw(200, inner.encode("utf-8"), "text/html; charset=utf-8")
-                    if parsed.path.endswith("/assets/app.js"):
+                    if parsed.path == "/toy/test1/71000000000000-v77/assets/app.js":
                         body = gzip.compress(b"window.__fakeToyLoaded = true;")
                         return self._send_raw(
                             200,
@@ -498,7 +524,7 @@ Xl69GV6klzgxW6d2xQIDAQAB
                             "application/javascript; charset=utf-8",
                             [("Content-Encoding", "gzip")],
                         )
-                    if parsed.path.endswith("/assets/style.css"):
+                    if parsed.path == "/toy/test1/71000000000000-v77/assets/style.css":
                         return self._send_raw(200, b"body{color:#111}", "text/css; charset=utf-8")
                     return self._send(404, {"code": -404, "message": "asset not found"})
 
@@ -700,6 +726,7 @@ def main():
             "TOY_HUB_BILI_BASE": bili.base,
             "TOY_HUB_PLAY_BASE": bili.base,
             "TOY_HUB_PASSPORT_BASE": bili.base,
+            "TOY_HUB_WEB_BASE": bili.base + "/outer",
             "PYTHONIOENCODING": "utf-8",
             "PYTHONUTF8": "1",
         }
@@ -1429,6 +1456,34 @@ def main():
         tester.check("play proxy rejects path traversal", status == 404, str(status))
         status, _, _, _ = call("GET", play_root + "assets/missing.js")
         tester.check("missing Toy asset -> 404", status == 404, str(status))
+        with bili.lock:
+            route_requests = list(bili.requests)
+        tester.check(
+            "runner resolves the authoritative inner build from Bilibili's outer page",
+            any(path.startswith("/outer/toy/test1/index.html") for path in route_requests)
+            and any("71000000000000-v77/index.html" in path for path in route_requests),
+            str(route_requests[-6:]),
+        )
+        status, _, _, gated_inner = call("GET", "/play/gated/777-v10/index.html")
+        tester.check(
+            "login-gated Toy falls back to its public unversioned entry",
+            status == 200 and "FAKE_GATED" in gated_inner and "play-shim.js" in gated_inner
+            and '"source": "unversioned"' in gated_inner and "toy-sdk.js" not in gated_inner,
+            "{} {}".format(status, gated_inner[:220]),
+        )
+        status, _, _, gated_asset = call("GET", "/play/gated/777-v10/game.js")
+        tester.check(
+            "unversioned fallback assets are mapped from the same public entry",
+            status == 200 and "__fakeGatedGame" in gated_asset,
+            "{} {}".format(status, gated_asset[:80]),
+        )
+        status, _, _, blocked_inner = call("GET", "/play/blocked/888-v10/index.html")
+        tester.check(
+            "truly login-gated Toy gets an explanatory page instead of a broken iframe",
+            status == 200 and "暂时无法在网页启动器运行" in blocked_inner
+            and "在 B 站打开" in blocked_inner,
+            "{} {}".format(status, blocked_inner[:160]),
+        )
 
         # ------------------------------------------------------------------ #
         tester.section("9c. web Bilibili password login (fake passport)")

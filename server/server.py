@@ -43,6 +43,8 @@ import re
 import secrets
 import sqlite3
 import sys
+import threading
+import time
 import traceback
 import urllib.error
 import urllib.request
@@ -52,7 +54,7 @@ from datetime import datetime, timezone
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlencode, urljoin, urlsplit
 
 APP_NAME = "BiliToy Hub"
 VERSION = "2.0.0"
@@ -104,12 +106,16 @@ BILI_USER_AGENT = (
 # extension or the Windows launcher.  Passport is used only for the optional
 # web Bilibili login; passwords are never stored.
 PLAY_BASE = (os.environ.get("TOY_HUB_PLAY_BASE") or "https://www.bilibilitoy.com").strip().rstrip("/")
+PLAY_OUTER_BASE = (os.environ.get("TOY_HUB_WEB_BASE") or "https://www.bilibili.com").strip().rstrip("/")
 PASSPORT_BASE = (
     os.environ.get("TOY_HUB_PASSPORT_BASE") or "https://passport.bilibili.com"
 ).strip().rstrip("/")
 PLAY_UPSTREAM_TIMEOUT = 25.0
 PLAY_MAX_BYTES = 64 * 1024 * 1024
 PLAY_SHIM_VERSION = "1"
+PLAY_ROUTE_TTL = 600.0
+PLAY_ROUTE_CACHE = {}
+PLAY_ROUTE_LOCK = threading.Lock()
 
 PLAY_CSP = (
     "default-src 'self' https: http: data: blob:; "
@@ -293,6 +299,112 @@ def toy_detail(toy_id: str) -> dict:
     except ApiError:
         return {}
     return data if isinstance(data, dict) else {}
+
+
+# --------------------------------------------------------------------------- #
+# Web Toy runner: resolve the real inner build from Bilibili's outer page
+# --------------------------------------------------------------------------- #
+def _fetch_play_bytes(url: str, limit: int = 2 * 1024 * 1024):
+    """GET without cookies; return (status, decompressed bytes).  0 = network error."""
+    request = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": BILI_USER_AGENT,
+            "Referer": "https://www.bilibili.com/",
+            "Accept": "text/html,application/xhtml+xml,application/javascript,*/*",
+            "Accept-Encoding": "identity",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=BILI_TIMEOUT) as response:
+            raw = response.read(limit + 1)
+            encoding = (response.headers.get("Content-Encoding") or "").strip().lower()
+            status = response.status
+    except urllib.error.HTTPError as exc:
+        return exc.code, b""
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return 0, b""
+    if len(raw) > limit:
+        raw = raw[:limit]
+    if encoding in ("gzip", "x-gzip"):
+        try:
+            raw = gzip.decompress(raw)
+        except OSError:
+            return 0, b""
+    elif encoding == "deflate":
+        try:
+            raw = zlib.decompress(raw)
+        except zlib.error:
+            return 0, b""
+    elif encoding and encoding != "identity":
+        return 0, b""
+    return status, raw
+
+
+def _play_prefix_from_outer(slug: str):
+    """Fetch bilibili.com/toy/<slug>/ and extract the real inner iframe path."""
+    outer = PLAY_OUTER_BASE + "/toy/" + quote(slug, safe="") + "/index.html"
+    status, raw = _fetch_play_bytes(outer)
+    if status != 200 or not raw:
+        return None
+    text = raw.decode("utf-8", "replace")
+    match = re.search(r"<iframe\b[^>]*\bsrc\s*=\s*[\"']([^\"']+)[\"']", text, flags=re.IGNORECASE)
+    if not match:
+        return None
+    try:
+        inner = urljoin(outer, match.group(1))
+        path = unquote(urlsplit(inner).path)
+    except ValueError:
+        return None
+    expected = "/toy/" + slug + "/"
+    if not path.startswith(expected) or "\\" in path or ".." in path.split("/"):
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in path):
+        return None
+    prefix = path.rsplit("/", 1)[0] + "/"
+    if not prefix.startswith(expected):
+        return None
+    return {"prefix": prefix, "source": "unversioned" if prefix == expected else "versioned"}
+
+
+def _play_prefix_unversioned(slug: str):
+    """Some login-gated Toys still expose a public unversioned entry."""
+    url = PLAY_BASE + "/toy/" + quote(slug, safe="") + "/index.html"
+    status, raw = _fetch_play_bytes(url, limit=64 * 1024)
+    if status == 200 and raw:
+        return {"prefix": "/toy/" + slug + "/", "source": "unversioned"}
+    return None
+
+
+def resolve_play_route(slug: str, toy_id: str, version: int, force: bool = False):
+    """Resolve the upstream inner prefix; cache it for asset requests.
+
+    Bilibili's outer page has the authoritative build id (often different from
+    the public detail version).  For login-gated Toys we try the public
+    unversioned entry; if even that is unavailable we return None and the
+    handler serves an explanatory page instead of a broken iframe.
+    """
+    key = slug + ":" + str(toy_id)
+    now = time.monotonic()
+    with PLAY_ROUTE_LOCK:
+        cached = PLAY_ROUTE_CACHE.get(key)
+    if cached and not force and cached.get("expires", 0) > now:
+        return cached
+
+    stale = cached if cached and cached.get("prefix") else None
+    route = _play_prefix_from_outer(slug)
+    if route is None:
+        route = _play_prefix_unversioned(slug)
+    if route is None:
+        outer = PLAY_OUTER_BASE + "/toy/" + quote(slug, safe="") + "/index.html"
+        status, _ = _fetch_play_bytes(outer)
+        if status == 0 and stale is not None:
+            return stale
+        return None
+    route["expires"] = now + PLAY_ROUTE_TTL
+    with PLAY_ROUTE_LOCK:
+        PLAY_ROUTE_CACHE[key] = route
+    return route
 
 
 # --------------------------------------------------------------------------- #
@@ -1346,7 +1458,7 @@ class ToyHubHandler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 self.close_connection = True
 
-    def _play_html(self, raw: bytes, slug: str, toy_id: str, version: int) -> bytes:
+    def _play_html(self, raw: bytes, slug: str, toy_id: str, version: int, route_source: str = "") -> bytes:
         try:
             text = raw.decode("utf-8")
         except UnicodeDecodeError:
@@ -1385,6 +1497,7 @@ class ToyHubHandler(BaseHTTPRequestHandler):
             "url": str(detail.get("url") or ""),
             "posterUrl": str(detail.get("poster_url") or ""),
             "category": str(detail.get("category") or ""),
+            "source": route_source or "versioned",
         }
         meta_json = json.dumps(meta, ensure_ascii=False).replace("</", "<\\/")
         boot = (
@@ -1430,6 +1543,56 @@ iframe{{display:block;width:100%;height:100%;height:100dvh;border:0;background:#
  referrerpolicy="no-referrer" allowfullscreen></iframe>
 </body></html>""".format(title=html.escape(title), src=html.escape(src, quote=True))
         return document.encode("utf-8")
+
+    def _serve_play_unavailable(self, slug: str, toy_id: str, version: int, head: bool = False):
+        outer = "https://www.bilibili.com/toy/" + quote(slug, safe="") + "/index.html"
+        document = """<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Toy 暂时无法在网页启动器运行 · Toy Hub</title>
+<style>
+html,body{{margin:0;min-height:100%;background:#f3eed9;color:#141210;
+font:15px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif}}
+.wrap{{max-width:580px;margin:0 auto;padding:56px 22px}}
+.card{{padding:28px;border:1px solid rgba(20,18,16,.18);border-radius:16px;background:#fffdf4;
+box-shadow:0 20px 60px rgba(20,18,16,.12)}}
+.eyebrow{{margin:0 0 8px;font-size:11px;letter-spacing:.16em;color:rgba(20,18,16,.58)}}
+h1{{margin:0 0 12px;font:600 28px/1.2 Georgia,"Songti SC",serif}}
+p{{margin:0 0 12px;color:rgba(20,18,16,.72)}}
+.actions{{display:flex;gap:10px;flex-wrap:wrap;margin-top:18px}}
+a{{display:inline-flex;align-items:center;border:1px solid #141210;border-radius:999px;padding:10px 16px;
+text-decoration:none;font-weight:600;font-size:14px}}
+.primary{{background:#141210;color:#f8f3df}}
+.ghost{{color:#141210;border-color:rgba(20,18,16,.22)}}
+code{{font-size:12px;color:rgba(20,18,16,.55)}}
+</style></head><body><div class="wrap"><div class="card">
+<p class="eyebrow">WEB LAUNCHER · UNAVAILABLE</p>
+<h1>这个 Toy 暂时无法在网页启动器运行</h1>
+<p>B 站没有向未登录请求提供这个作品的网页内容（可能是登录 / 水印限制，或作品没有公开的网页入口）。Toy Hub 不会伪造 B 站登录态来读取受限内容。</p>
+<p>可以点「在 B 站打开」登录 B 站后游玩；也可以返回 Toy 广场选择其他作品。</p>
+<div class="actions"><a class="primary" href="{outer}" target="_blank" rel="noopener noreferrer">在 B 站打开</a>
+<a class="ghost" href="../../">返回 Toy 广场</a></div>
+<p><code>Toy {toy_id} · v{version} · {slug}</code></p>
+</div></div></body></html>""".format(
+            outer=html.escape(outer, quote=True),
+            toy_id=html.escape(str(toy_id)),
+            version=int(version),
+            slug=html.escape(slug),
+        )
+        data = document.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'self'")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.end_headers()
+        if not head:
+            try:
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                self.close_connection = True
 
     def _serve_play(self, path: str, head: bool = False):
         decoded = unquote(path)
@@ -1480,12 +1643,25 @@ iframe{{display:block;width:100%;height:100%;height:100dvh;border:0;background:#
         if any(segment in ("", ".", "..") for segment in segments):
             self._send_plain(404, "Not Found")
             return
-        upstream_rel = "/toy/{}/{}-v{}/{}".format(
-            quote(slug, safe=""),
-            quote(str(toy_id), safe=""),
-            version,
-            "/".join(quote(segment, safe="") for segment in segments),
+        is_html_request = segments[-1].lower() in ("index.html", "index.htm") or any(
+            segment.lower().endswith((".html", ".htm")) for segment in segments
         )
+        route = resolve_play_route(slug, str(toy_id), version, force=is_html_request)
+        if route is None:
+            if is_html_request:
+                self._serve_play_unavailable(slug, str(toy_id), version, head=head)
+            else:
+                self._send_plain(404, "Toy 资源不存在")
+            return
+        route_prefix = str(route.get("prefix") or "")
+        route_source = str(route.get("source") or "")
+        if not route_prefix.startswith("/toy/") or "\\" in route_prefix or ".." in route_prefix.split("/"):
+            if is_html_request:
+                self._serve_play_unavailable(slug, str(toy_id), version, head=head)
+            else:
+                self._send_plain(404, "Toy 资源不存在")
+            return
+        upstream_rel = route_prefix + "/".join(quote(segment, safe="") for segment in segments)
         query = urlsplit(self.path).query
         upstream = PLAY_BASE + upstream_rel + (("?" + query) if query else "")
         request = urllib.request.Request(
@@ -1505,7 +1681,10 @@ iframe{{display:block;width:100%;height:100%;height:100dvh;border:0;background:#
                 upstream_status = response.status
         except urllib.error.HTTPError as exc:
             if exc.code in (404, 410):
-                self._send_plain(404, "Toy 资源不存在")
+                if is_html_request:
+                    self._serve_play_unavailable(slug, str(toy_id), version, head=head)
+                else:
+                    self._send_plain(404, "Toy 资源不存在")
             else:
                 self._send_plain(502, "Toy 资源暂时无法读取")
             return
@@ -1534,14 +1713,15 @@ iframe{{display:block;width:100%;height:100%;height:100dvh;border:0;background:#
             self._send_plain(502, "Toy 资源过大")
             return
         if upstream_status != 200:
-            self._send_plain(502, "Toy 资源服务返回了错误")
+            if is_html_request:
+                self._serve_play_unavailable(slug, str(toy_id), version, head=head)
+            else:
+                self._send_plain(502, "Toy 资源服务返回了错误")
             return
 
-        is_html = segments[-1].lower() in ("index.html", "index.htm") or any(
-            segment.lower().endswith((".html", ".htm")) for segment in segments
-        )
+        is_html = is_html_request
         if is_html:
-            raw = self._play_html(raw, slug, str(toy_id), version)
+            raw = self._play_html(raw, slug, str(toy_id), version, route_source)
             content_type = "text/html; charset=utf-8"
         else:
             content_type = upstream_type or "application/octet-stream"
