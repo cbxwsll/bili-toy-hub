@@ -497,6 +497,28 @@ Xl69GV6klzgxW6d2xQIDAQAB
                     return self._send(200, {"code": 0, "message": "0", "data": {"code": 86101, "message": "未扫码"}})
 
                 if parsed.path.startswith("/toy/"):
+                    if parsed.path == "/toy/redirected/999-v10/index.html":
+                        target = app.base + "/toy/redirected/999-v51748/index.html"
+                        return self._send_raw(
+                            302,
+                            b"",
+                            "text/html; charset=utf-8",
+                            [("Location", target)],
+                        )
+                    if parsed.path == "/toy/redirected/999-v51748/index.html":
+                        inner = (
+                            '<!doctype html><html><head>'
+                            '<script src="//s1.hdslb.com/bfs/seed/toy/app/sdk/toy-sdk.js"></script>'
+                            '</head><body><div id="app">FAKE_REDIRECTED</div>'
+                            '<script src="./assets/app.js"></script></body></html>'
+                        )
+                        return self._send_raw(200, inner.encode("utf-8"), "text/html; charset=utf-8")
+                    if parsed.path == "/toy/redirected/999-v51748/assets/app.js":
+                        return self._send_raw(
+                            200,
+                            b"window.__fakeRedirected = true;",
+                            "application/javascript; charset=utf-8",
+                        )
                     if parsed.path == "/toy/gated/index.html":
                         inner = (
                             '<!doctype html><html><head>'
@@ -1539,6 +1561,20 @@ def main():
             "unversioned fallback assets are mapped from the same public entry",
             status == 200 and "__fakeGatedGame" in gated_asset,
             "{} {}".format(status, gated_asset[:80]),
+        )
+        status, _, _, redirected_inner = call("GET", "/play/redirected/999-v10/index.html")
+        tester.check(
+            "login-gated Toy follows its public versioned redirect to the real build",
+            status == 200 and "FAKE_REDIRECTED" in redirected_inner
+            and "play-shim.js" in redirected_inner and '"source": "versioned"' in redirected_inner
+            and "toy-sdk.js" not in redirected_inner,
+            "{} {}".format(status, redirected_inner[:220]),
+        )
+        status, _, _, redirected_asset = call("GET", "/play/redirected/999-v10/assets/app.js")
+        tester.check(
+            "versioned redirect builds map assets from the redirected prefix",
+            status == 200 and "__fakeRedirected" in redirected_asset,
+            "{} {}".format(status, redirected_asset[:80]),
         )
         status, _, _, blocked_inner = call("GET", "/play/blocked/888-v10/index.html")
         tester.check(

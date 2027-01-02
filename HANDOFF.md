@@ -48,13 +48,13 @@
 
 - `launcher/tests/test-inject.cjs`：27 项全部通过（真实账号数据 / 权限弹窗 / 关注三连充电开关 / 混合开关 / 云存档原方法）。
 - `launcher`：`dotnet build -c Release` 通过（仅 WindowsBase 版本警告）。
-- `server/smoke_test.py`：173 passed, 0 failed（追加真实构建号解析、登录限制作品回退、外壳加载提示、gzip 透传、内容哈希资源长期缓存、`.hdr` 压缩、B 站短信 / 密码 / 二维码登录、会话合并、账户绑定入口等）。
+- `server/smoke_test.py`：175 passed, 0 failed（追加真实构建号解析、版本化入口跳转构建解析、登录限制作品回退、外壳加载提示、gzip 透传、内容哈希资源长期缓存、`.hdr` 压缩、B 站短信 / 密码 / 二维码登录、会话合并、账户绑定入口等）。
 - 网页端用 headless 浏览器通过 Caddy 风格前缀验证过注册 / 退出 / 登录 / 收藏 / 云存档 / 支持页 / 前缀资源（服务端版本 2.0.0 交付说明记录）。
 - 公开部署已验证：`https://skylin.xin/project/toy-hub/` 返回 200，`/project/toy-hub` 308 到尾斜杠，`/api/health` 与 `/api/support` 正常，页面包含首次免责声明（`firstRunModal`）、GitHub 图标和页脚免责声明；站点 `/api/auth/me` 仍由 chat-app 处理（401）。
 - Toy Hub 首次访问免责声明与 GitHub 图标已加入服务端网页；启动器首次免责声明、GitHub 图标、Hub 面板与云存档按钮已接入。
 - 网页首屏已改为公开 Toy 广场：未登录进入即显示实时列表，支持分页、分类、搜索、每日推荐与每周精选，点击直达 B 站作品；登录只影响收藏 / 云存档 / 账户。
 - 网页主按钮已改为「进入游戏」，由网页启动器承载：`/play/<slug>/<id>-v<version>/` 外壳 + 同源 iframe 代理 Toy 内页，服务端移除官方宿主 SDK、注入 `play-shim.js`，不再依赖 `bilitoy://` 或 Windows 启动器。
-- 运行器不再把公开 `version` 当内页构建号：会读取 B 站 Toy 外壳中的 iframe 定位真实内页；登录 / 水印限制作品回退公开非版本化入口，并在齿轮面板标注「兼容模式」；没有公开入口则显示说明页和「在 B 站打开」。
+- 运行器不再把公开 `version` 当内页构建号：会读取 B 站 Toy 外壳中的 iframe 定位真实内页；登录 / 水印限制作品若版本化入口 302 到公开构建（如 `fx-simple` 的 `-v9` → `-v51748`）会跟随该跳转，再回退公开非版本化入口并在齿轮面板标注「兼容模式」；没有公开入口则显示说明页和「在 B 站打开」。全程不使用或保存 B 站 SESSDATA。
 - Toy 资源代理会向 B 站请求 gzip，并在浏览器支持时直接透传压缩字节；HTML 仍解压后注入适配层再按需压缩。资源缓存从 300 秒延长到 86400 秒，避免首次进入时因未压缩大资源拖慢加载、触发作品自身的首屏超时。
 - 带内容哈希的 Toy 静态资源使用 `Cache-Control: public, max-age=31536000, immutable`；其他资源 86400 秒。`.hdr` / `.gltf` / `.wasm` 等可压缩二进制在浏览器支持时也会 gzip（实测 `.hdr` 可压到约 79%）。大型 3D 作品首次进入仍受服务器约 5Mbps 出口带宽限制。
 - 网页适配层提供 `window.toy` 的存储、作者、支持判定改写、齿轮、收藏 / 云存档同步；网页 B 站登录默认短信验证码，可切换密码 / 二维码，Toy Hub 以 HttpOnly Cookie 保留 180 天；密码、验证码与 B 站 SESSDATA 不落库。

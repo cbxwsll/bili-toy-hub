@@ -394,6 +394,86 @@ def _play_prefix_unversioned(slug: str):
     return None
 
 
+def _play_prefix_from_versioned(slug: str, toy_id: str, version: int):
+    """Follow a public versioned entry's redirect to the real inner build.
+
+    Some watermark-gated Toys hide the iframe on the outer page but still
+    serve the versioned index as a 302 to a public build (e.g. fx-simple).
+    Only the same Bilibili Toy host and /toy/<slug>/ subtree are accepted;
+    login gates and error shells are rejected.
+    """
+    try:
+        version_text = str(int(version))
+    except (TypeError, ValueError):
+        return None
+    url = (
+        PLAY_BASE
+        + "/toy/"
+        + quote(slug, safe="")
+        + "/"
+        + quote(str(toy_id), safe="")
+        + "-v"
+        + version_text
+        + "/index.html"
+    )
+    request = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": BILI_USER_AGENT,
+            "Referer": "https://www.bilibili.com/",
+            "Accept": "text/html,application/xhtml+xml,application/javascript,*/*",
+            "Accept-Encoding": "identity",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=BILI_TIMEOUT) as response:
+            status = response.status
+            raw = response.read(64 * 1024 + 1)
+            encoding = (response.headers.get("Content-Encoding") or "").strip().lower()
+            final_url = response.geturl()
+    except urllib.error.HTTPError:
+        return None
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return None
+    if status != 200 or not raw:
+        return None
+    if encoding in ("gzip", "x-gzip"):
+        try:
+            raw = gzip.decompress(raw)
+        except OSError:
+            return None
+    elif encoding == "deflate":
+        try:
+            raw = zlib.decompress(raw)
+        except zlib.error:
+            return None
+    elif encoding and encoding != "identity":
+        return None
+    try:
+        final = urlsplit(final_url)
+        play_base = urlsplit(PLAY_BASE)
+    except ValueError:
+        return None
+    if final.scheme not in ("http", "https") or final.netloc.lower() != play_base.netloc.lower():
+        return None
+    path = unquote(final.path)
+    expected = "/toy/" + slug + "/"
+    if not path.startswith(expected) or "\\" in path or ".." in path.split("/"):
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in path):
+        return None
+    text = raw.decode("utf-8", "ignore")
+    if "__TOY_LOGIN_GATE__" in text or "login-gate/index.js" in text or "出错啦" in text:
+        return None
+    prefix = path.rsplit("/", 1)[0] + "/"
+    if not prefix.startswith(expected):
+        return None
+    return {
+        "prefix": prefix,
+        "source": "unversioned" if prefix == expected else "versioned",
+    }
+
+
 def resolve_play_route(slug: str, toy_id: str, version: int, force: bool = False):
     """Resolve the upstream inner prefix; cache it for asset requests.
 
@@ -411,6 +491,8 @@ def resolve_play_route(slug: str, toy_id: str, version: int, force: bool = False
 
     stale = cached if cached and cached.get("prefix") else None
     route = _play_prefix_from_outer(slug)
+    if route is None:
+        route = _play_prefix_from_versioned(slug, str(toy_id), version)
     if route is None:
         route = _play_prefix_unversioned(slug)
     if route is None:
